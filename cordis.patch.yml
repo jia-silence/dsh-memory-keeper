@@ -1,0 +1,4 @@
+- insert:
+    - id: memory-keeper
+      name: 'dsh-memory-keeper'
+      config: {}

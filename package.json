@@ -1,0 +1,34 @@
+{
+  "name": "dsh-memory-keeper",
+  "version": "1.0.0",
+  "description": "小鲸的记忆整理：按 profile 配置每日定时备份、重建索引、每日自检、扫描近 24 小时会话；只有扫到新文本才唤醒专用会话「记忆整理」。v1.0 新增 core/topics 内容指纹快照、分层体检警告，以及整理前后的差异回执（reports/）。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "core.js",
+    "cordis.patch.yml",
+    "locale/en.json",
+    "locale/zh.json",
+    "icon.svg",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=20.18",
+    "dsh": "^0.3.0-rc.4"
+  },
+  "license": "MIT"
+}

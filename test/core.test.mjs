@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { latestDueSlot, localStamp, computeDue, nextDueAt, resolveConfig, loadStateFile, saveStateFile, parseIndexOutput, parseScanOutput, buildCurationPrompt, collectMemorySnapshot, auditSnapshot, diffSnapshots, describeDiff, snapshotSummary, writeReport } from '../core.js';
+import { _internals } from '../index.js';
+
+const TZ = 'America/Toronto';
+let passed = 0;
+const check = (name, fn) => { try { fn(); passed++; console.log('PASS ' + name); } catch (e) { console.log('FAIL ' + name + ': ' + (e?.message || e)); throw e; } };
+const at = (iso) => Date.parse(iso);
+
+check('Toronto 本地时间：EST', () => assert.equal(localStamp(at('2026-12-22T01:50:00Z'), TZ), '2026-12-21 20:50'));
+check('Toronto 本地时间：EDT', () => assert.equal(localStamp(at('2026-07-01T12:00:00Z'), TZ), '2026-07-01 08:00'));
+check('03:00 前最近一拍是昨天', () => assert.equal(latestDueSlot(at('2026-12-22T07:59:00Z'), TZ), '2026-12-21 03:00'));
+check('03:00 整刚到拍', () => assert.equal(latestDueSlot(at('2026-12-22T08:00:00Z'), TZ), '2026-12-22 03:00'));
+check('03:00 后仍是今天', () => assert.equal(latestDueSlot(at('2026-12-22T08:00:30Z'), TZ), '2026-12-22 03:00'));
+check('下一拍=明天 03:00 EST', () => assert.equal(nextDueAt(at('2026-12-22T01:50:00Z'), TZ), at('2026-12-22T08:00:00Z')));
+check('下一拍=明天 03:00 EDT', () => assert.equal(nextDueAt(at('2026-07-01T12:00:00Z'), TZ), at('2026-07-02T07:00:00Z')));
+check('未到点不跑', () => assert.equal(computeDue({ lastHandledSlot: '2026-12-21 03:00' }, at('2026-12-22T01:50:00Z'), { timezone: TZ }).due, false));
+check('到点跑一次', () => { const d = computeDue({ lastHandledSlot: '2026-12-21 03:00' }, at('2026-12-22T08:00:30Z'), { timezone: TZ }); assert.equal(d.due, true); assert.equal(d.slot, '2026-12-22 03:00'); assert.equal(d.attempt, 1); assert.equal(d.reason, 'due'); });
+check('停机多天只补最近一拍', () => { const d = computeDue({ lastHandledSlot: '2026-12-18 03:00' }, at('2026-12-22T08:00:30Z'), { timezone: TZ }); assert.equal(d.due, true); assert.equal(d.slot, '2026-12-22 03:00'); });
+check('重试未到时间等', () => { const st = { lastHandledSlot: '2026-12-21 03:00', retry: { slot: '2026-12-22 03:00', attempts: 1, nextAt: '2026-12-22T08:10:00Z' } }; const d = computeDue(st, at('2026-12-22T08:05:00Z'), { timezone: TZ }); assert.equal(d.due, false); assert.equal(d.reason, 'waiting-retry'); assert.equal(d.attempt, 2); });
+check('重试到点', () => { const st = { lastHandledSlot: '2026-12-21 03:00', retry: { slot: '2026-12-22 03:00', attempts: 1, nextAt: '2026-12-22T08:10:00Z' } }; const d = computeDue(st, at('2026-12-22T08:10:01Z'), { timezone: TZ }); assert.equal(d.due, true); assert.equal(d.reason, 'retry'); assert.equal(d.attempt, 2); });
+check('重试用尽不再跑', () => { const st = { lastHandledSlot: '2026-12-21 03:00', retry: { slot: '2026-12-22 03:00', attempts: 3, nextAt: '2026-12-22T08:45:00Z' } }; const d = computeDue(st, at('2026-12-22T10:00:00Z'), { timezone: TZ }); assert.equal(d.due, false); assert.equal(d.reason, 'retry-exhausted'); });
+check('空水位线=未初始化', () => assert.equal(computeDue({}, at('2026-12-22T08:00:30Z'), { timezone: TZ }).reason, 'uninitialized'));
+check('解析索引输出', () => assert.equal(parseIndexOutput('index rebuilt: 31 sections -> D:\\DSH_DATA\\文档\\记忆索引.md').sections, 31));
+check('解析扫描输出', () => { const s = parseScanOutput('noise\nscanned sessions=6 textEvents=51 lines=80 -> D:\\DSH_DATA\\tmp\\scan24h-out.txt'); assert.equal(s.sessions, 6); assert.equal(s.textEvents, 51); assert.equal(s.lines, 80); });
+check('默认配置路径', () => { const c = resolveConfig({}, { USERPROFILE: 'C:\\Users\\jiaba', DSH_WORKSPACE: 'D:\\DSH_DATA' }); assert.equal(c.hour, 3); assert.equal(c.timezone, 'America/Toronto'); assert.equal(c.backupScript, 'D:\\DSH_DATA\\迁移\\sync-core.ps1'); assert.equal(c.corePath, 'C:\\Users\\jiaba\\.dsh\\soul-md\\memory\\global\\core.md'); });
+check('整理提示包含扫描与备份路径', () => { const c = resolveConfig({}, { USERPROFILE: 'C:\\Users\\jiaba', DSH_WORKSPACE: 'D:\\DSH_DATA' }); const p = buildCurationPrompt(c, '2026-12-22 03:00', { sessions: 2, textEvents: 7, lines: 9 }); assert.ok(p.includes('textEvents=7')); assert.ok(p.includes('core.backup-2026-12-22-0300.md')); assert.ok(p.includes('memory_rewrite')); });
+check('配置接受字符串钟点、派生 topics/reports 目录', () => { const c = resolveConfig({ hour: '23', minute: '30', workspace: 'D:\\W', stateDir: 'state' }, { USERPROFILE: 'C:\\Users\\u' }); assert.equal(c.hour, 23); assert.equal(c.minute, 30); assert.equal(c.topicsDir, 'C:\\Users\\u\\.dsh\\soul-md\\memory\\global\\topics'); assert.equal(c.reportsDir, 'D:\\W\\state\\reports'); assert.equal(c.maxReports, 30); const bad = resolveConfig({ hour: '99', minute: -1 }, { USERPROFILE: 'C:\\Users\\u', DSH_WORKSPACE: 'D:\\W' }); assert.equal(bad.hour, 3); assert.equal(bad.minute, 0); });
+
+const tmp = path.join('D:\\DSH_DATA\\tmp', 'memory-keeper-unit-test');
+fs.rmSync(tmp, { recursive: true, force: true });
+fs.mkdirSync(tmp, { recursive: true });
+try {
+  const sf = path.join(tmp, 'state.json');
+  saveStateFile(sf, { lastHandledSlot: '2026-12-21 03:00', nested: { a: 1 } });
+  saveStateFile(sf, { lastHandledSlot: '2026-12-21 03:00', nested: { a: 2 } });
+  const loaded = loadStateFile(sf);
+  check('状态原子写/读回', () => { assert.equal(loaded.error, ''); assert.equal(loaded.state.nested.a, 2); assert.equal(fs.readdirSync(tmp).filter((n) => n.includes('.tmp-')).length, 0); });
+  fs.writeFileSync(path.join(tmp, 'bad.json'), '{oops', 'utf8');
+  const bad = loadStateFile(path.join(tmp, 'bad.json'));
+  check('坏状态文件有备份且报错', () => { assert.ok(bad.error.startsWith('parse')); assert.ok(fs.readdirSync(tmp).some((n) => n.startsWith('bad.json.corrupt-'))); });
+  const memCfg = resolveConfig({ workspace: tmp, stateDir: path.join(tmp, 'state'), reportsDir: path.join(tmp, 'reports'), corePath: path.join(tmp, 'memory', 'global', 'core.md'), coreWarnBytes: 900, topicWarnBytes: 400, maxReports: 2 }, { USERPROFILE: tmp, DSH_WORKSPACE: tmp });
+  fs.mkdirSync(path.join(memCfg.topicsDir), { recursive: true });
+  fs.writeFileSync(memCfg.corePath, '# core\n## A\nhello\n## A\ndup\n' + 'x'.repeat(1000), 'utf8');
+  fs.writeFileSync(path.join(memCfg.topicsDir, 'a.md'), '# a\n## 主题\ncontent\n', 'utf8');
+  fs.writeFileSync(path.join(memCfg.topicsDir, 'big.md'), '# big\n' + 'y'.repeat(500), 'utf8');
+  const s1 = collectMemorySnapshot(memCfg);
+  check('快照只读统计 core/topics 指纹', () => { assert.equal(s1.fileCount, 3); assert.equal(s1.topics.length, 2); assert.ok(s1.core.bytes > 1000); assert.equal(s1.core.headings.length, 2); assert.equal(s1.core.headings[0], '## A'); assert.match(s1.core.sha256, /^[0-9a-f]{64}$/); });
+  check('体检给出超限与重复标题警告且不改文件', () => { const w = auditSnapshot(s1, memCfg); assert.ok(w.some((x) => x.includes('core.md') && x.includes('超过建议上限'))); assert.ok(w.some((x) => x.includes('重复的二级标题') && x.includes('## A'))); assert.ok(w.some((x) => x.includes('topic big.md'))); assert.ok(fs.existsSync(memCfg.corePath)); });
+  check('整理提示带上记忆快照与体检警告', () => { const p = buildCurationPrompt(memCfg, '2026-12-22 03:00', { sessions: 2, textEvents: 7, lines: 9 }, s1); assert.ok(p.includes('记忆快照：')); assert.ok(p.includes('体检警告')); assert.ok(p.includes(memCfg.topicsDir)); assert.ok(p.includes('只处理过去 24 小时')); });
+  fs.writeFileSync(memCfg.corePath, '# core\n## A\nhello\n## B\nnew line\n', 'utf8');
+  fs.writeFileSync(path.join(memCfg.topicsDir, 'a.md'), '# a\n## 主题\nchanged\n', 'utf8');
+  fs.unlinkSync(path.join(memCfg.topicsDir, 'big.md'));
+  fs.writeFileSync(path.join(memCfg.topicsDir, 'c.md'), '# c\nnew topic\n', 'utf8');
+  const s2 = collectMemorySnapshot(memCfg);
+  const diff = diffSnapshots(s1, s2);
+  check('前后快照差异：新增/删除/修改/字节行数', () => { assert.equal(diff.changed, true); assert.deepEqual(diff.added, ['c.md']); assert.deepEqual(diff.removed, ['big.md']); assert.deepEqual(diff.modified, ['core.md', 'topics/a.md']); assert.equal(diff.afterCoreLines - diff.beforeCoreLines, diff.deltaCoreLines); assert.equal(diff.afterBytes - diff.beforeBytes, diff.deltaBytes); assert.ok(describeDiff(diff).includes('修改 core.md')); assert.ok(snapshotSummary(s2, memCfg).includes('2 个 topics')); });
+  check('无变化快照差异为 changed=false', () => { const d = diffSnapshots(s2, collectMemorySnapshot(memCfg)); assert.equal(d.changed, false); assert.ok(describeDiff(d).includes('内容无变化')); });
+  const rep1 = writeReport(memCfg, { at: '2026-12-23T01:00:00.000Z', kind: 'test', status: 'ok', steps: [{ name: 'backup', ok: true, ms: 12, summary: '1 文件' }], scan: { sessions: 1, textEvents: 2, lines: 3, outPath: 'out.txt' }, before: s1, after: s2, diff, warnings: auditSnapshot(s2, memCfg) });
+  check('回执写 JSON/Markdown/latest 且内容含真实差异', () => { assert.ok(fs.existsSync(rep1.jsonFile)); assert.ok(fs.existsSync(rep1.mdFile)); const md = fs.readFileSync(path.join(memCfg.reportsDir, 'latest.md'), 'utf8'); assert.ok(md.includes('修改 core.md')); assert.ok(md.includes('backup: ok 12ms')); const j = JSON.parse(fs.readFileSync(path.join(memCfg.reportsDir, 'latest.json'), 'utf8')); assert.equal(j.diff.added[0], 'c.md'); });
+  writeReport(memCfg, { at: '2026-12-23T02:00:00.000Z', kind: 'test', status: 'ok' });
+  writeReport(memCfg, { at: '2026-12-23T03:00:00.000Z', kind: 'test', status: 'ok' });
+  check('回执按 maxReports 清理旧文件', () => { const jsons = fs.readdirSync(memCfg.reportsDir).filter((n) => n.endsWith('.json') && n !== 'latest.json'); assert.equal(jsons.length, 2); assert.ok(!jsons.some((n) => n.startsWith('2026-12-23T01-00-00'))); assert.ok(fs.existsSync(path.join(memCfg.reportsDir, 'latest.json'))); assert.ok(!fs.existsSync(rep1.mdFile)); });
+  const r = await _internals.runChild(process.execPath, ['-e', 'console.log("child-ok")'], { cwd: tmp });
+  check('子进程执行与输出解码', () => { assert.equal(r.code, 0); assert.equal(r.stdout.trim(), 'child-ok'); });
+  const r2 = await _internals.runChild(process.execPath, ['-e', 'console.error("boom"); process.exit(3)'], { cwd: tmp });
+  check('子进程非零退出', () => { assert.equal(r2.code, 3); assert.ok(r2.stderr.includes('boom')); });
+  // 整理回执收尾：专用会话还忙时绝不落回执；空闲后消费 pendingReceipt、落盘真实差异并只写一次。
+  let busy = true;
+  const fakeCtx = { get: (name) => name === 'sessionController' ? { state: async () => ({ running: busy, queue: [] }) } : undefined };
+  const beforePending = s1;
+  saveStateFile(memCfg.stateFile, { lastHandledSlot: '2026-12-22 03:00', sessionId: 's-fake', lastRun: { status: 'delivered' }, pendingReceipt: { slot: '2026-12-22 03:00', sessionId: 's-fake', at: Date.now() - 10000, before: beforePending } });
+  const stillBusy = await _internals.finalizePendingReceipt(fakeCtx, memCfg, {}, undefined);
+  check('回执收尾：会话忙时不落盘', () => { assert.equal(stillBusy, null); assert.ok(loadStateFile(memCfg.stateFile).state.pendingReceipt); assert.equal(loadStateFile(memCfg.stateFile).state.lastReceipt, undefined); });
+  busy = false;
+  const finalReport = await _internals.finalizePendingReceipt(fakeCtx, memCfg, {}, undefined);
+  check('回执收尾：会话空闲后消费 pendingReceipt 并写回执', () => { assert.ok(finalReport); assert.equal(finalReport.kind, 'curation-receipt'); assert.equal(finalReport.diff.changed, true); assert.deepEqual(finalReport.diff.modified.sort(), ['core.md', 'topics/a.md']); const st = loadStateFile(memCfg.stateFile).state; assert.equal(st.pendingReceipt, undefined); assert.equal(st.lastReceipt.slot, '2026-12-22 03:00'); assert.equal(st.lastReceipt.report.md, finalReport.mdFile); assert.ok(fs.existsSync(finalReport.mdFile)); const md = fs.readFileSync(finalReport.mdFile, 'utf8'); assert.ok(md.includes('# 记忆维护回执 — curation-receipt')); assert.ok(md.includes('## 记忆快照')); assert.ok(md.includes('修改 core.md')); assert.ok(md.includes('新增 c.md')); assert.ok(md.includes('删除 big.md')); });
+  const again = await _internals.finalizePendingReceipt(fakeCtx, memCfg, {}, undefined);
+  check('回执收尾：幂等，不重复写', () => { assert.equal(again, null); assert.equal(loadStateFile(memCfg.stateFile).state.lastReceipt.report.md, finalReport.mdFile); });
+} finally {
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+console.log('ALL PASS: ' + passed);

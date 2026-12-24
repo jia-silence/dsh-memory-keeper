@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Memory Keeper",
+    "description": "Runs Xiaojing's daily memory maintenance at the configured time (23:30 America/Toronto in this profile): backup, index rebuild, daily self-check, and a 24h scan. Wakes the dedicated curation session only when new material exists. v1.0 snapshots core.md and topics, audits them, and writes before/after diff receipts."
+  }
+}
