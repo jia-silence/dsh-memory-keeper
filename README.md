@@ -1,37 +1,62 @@
 # dsh-memory-keeper
 
-[English](README.en.md) · 当前版本 1.1.0-daily.1（白天暂存试运行原型）
+[English](README.en.md) · 当前版本 2.0.0
 
 ## 功能简介
 
-把每日记忆维护做成一个带定时、水位线、失败重试和可见回执的 DSH 插件：不需要模型判断的部分在宿主后台跑，只有扫到新文本或存在已收口的白天暂存时，才唤醒专用会话「记忆整理」做内容判断。
+小鲸的**白天暂存库主人 + 每日记忆整理联动插件**。官方 `dsh-soul-md`（当前适配 `0.18.x`）保持原样，不改源码、不改它的目录；keeper 自己保存白天粗稿，夜间做确定性维护，再让整理会话把值得留下的内容写入官方长期记忆。
 
-- **定时与补跑**：按 profile 配置的本地时间每日跑一拍（本机配置为 23:30 America/Toronto），DSH 没开或机器休眠错过的拍只补最近一拍；同一拍处理过不重复跑。
-- **确定性四步**：调用工作区里的备份、重建索引、每日自检、近 24 小时扫描脚本；任一步失败按 15 分钟 × 已失败次数退避，最多 3 次；卸载/重载打断不记失败、不推进水位线；既没有新文本也没有待整理暂存时只记 `no-new-material`，不唤醒模型。
-- **记忆快照与分层体检（v1.0）**：只读扫描 `core.md` 与 `topics/*.md`，记录字节数、行数、二级标题和 SHA-256 指纹；对 core 超 64 KB、单个 topic 超 32 KB、core 二级标题重复给出警告。警告只作参考，不自动删改记忆。
-- **整理回执（v1.0）**：唤醒时保存整理前快照；专用会话空闲后自动再拍一次，生成前后差异（新增/修改/删除的文件、总字节与 core 行数变化）及体检结果，写入 `reports/` 的 JSON、Markdown 与 `latest.*`，默认保留最近 30 份。模型仍通过 `memory_rewrite` 等工具整理记忆，插件不代写、不评断内容质量。
-- **白天暂存整理（v1.1.0-daily.1 原型）**：配合 `dsh-soul-md` 的当日原始暂存原型（`memory_append` 白天写到 `daily/YYYY-MM-DD.md`，23:30 换日）。整理时会枚举已收口的暂存日并附在任务里，提示整理会话用 `memory_daily_read` 指定日期读原文，再决定哪些并入 core / topics / 精选块；与扫描文本重叠时用暂存补细节、不重复记两遍。整理会话空闲后，插件先把这一拍暂存原件移入 `archive/`（同名追加而不是覆盖，原文不删），再拍整理后指纹并写回执；回执和 `status` 会显示待整理与已归档的暂存。暂存归档失败时不写完成回执、保留 `pendingReceipt`，下一拍重试。即使扫描窗口里没有新文本，只要有待整理暂存也会唤醒整理。
-- **工具 `memory_keeper`**：`status`（下一拍、水位线、最近运行、当前快照、待整理暂存、回执）、`audit`（只读体检）、`receipt`（看最近整理回执）、`test`（只跑确定性四步并出自检回执，不唤醒模型、不动水位线、不归档暂存）、`test-delivery`（投递通道测试，不改记忆）、`run`（手动真实整理，会唤醒模型、可能改记忆）。
+- **白天暂存 `memory_daily_append`**：各会话白天把偏好、决定、进展、琐事等粗稿追加到 keeper 自有库（默认 `<workspace>\03-工具\记忆维护\daily\YYYY-MM-DD.md`）。原文只追加不改写，每条带稳定编号 `kd-…` 和注释标记；旁边的 `daily-ledger\YYYY-MM-DD.json` 记录指纹与状态 `pending → confirmed → archived`。同一天的粗稿由配置的时区和定时唯一决定如何换日。
+- **读取 `memory_daily_read`**：按日期读取暂存原文（可选编号、条数/长度上限），也可以直接读原文文件。整理会话和日常查询都用它看粗稿，不把暂存当长期记忆。
+- **当日上下文注入**：插件通过 DSH `systemPrompt` 动态注入当天未完的暂存摘要（受 `dailyInjectMaxChars` 限制，设 0 可关）。注入只读当天热稿；已收口的旧日待整理原文只在夜间整理任务里出现，不常驻上下文。
+- **整理联动**：定时唤醒前只读检查官方 `dsh-soul-md` 是否存在、启用、版本是否为 `0.18.x`、记忆路径是否能从 profile 配置解析。不满足就明确失败并停手：不跑脚本、不唤醒模型、不推进水位线。
+- **确定性四步**：按 profile 配置的本地时间（本机配置为每日 23:30 America/Toronto）调用工作区备份、重建索引、每日自检、近 24 小时扫描脚本；失败按 `retryDelayMinutes × 已尝试次数` 退避，最多 `maxAttempts` 次。卸载/重载打断不记失败、不推进水位线。
+- **唤醒条件与整理**：扫描窗口有新文本，或 keeper 自有库有已收口（日期早于当前热稿日）且仍有 `pending` 条目的暂存日，才唤醒专用会话「记忆整理」。两者都没有只记 `no-new-material`，不花生成额度。整理任务附扫描结果、长期记忆快照、待整理暂存日/编号/批次号，要求只用官方 `memory_*` 或记忆文件写长期记忆，逐条对照编号合并，不重复记两遍，不改暂存原文或账本。
+- **显式确认门控**：投递后记 `pendingReceipt`（批次号、发起会话、待归档文件指纹）。整理会话全部完工后必须调用 `memory_keeper { action: "confirm-curation", batchId, slot, summary }`；只有发起本批的同一会话能确认。确认只给账本条目和 pending 盖章，**必须等该会话空闲后**插件才校验原文指纹、把整份原文逐字节移入 `daily\archive\`，再拍整理后快照，写完成回执并清 pending。模型停了却没确认、原文投递后被改、指纹不符：都不归档、不写完成回执，保留待下一拍重试。归档是移动原件而非删除，未确认的条目不归档。
+- **回执与体检**：`curation-receipt` 回执含整理前后差异（新增/修改/删除、总字节、core 行数）、体检警告、本批暂存从哪移到哪及其指纹、整理会话的确认摘要；JSON/Markdown/latest 写在 `reports/`，默认留最近 30 份。core 超 64 KB、单 topic 超 32 KB、core 二级标题重复只给警告，不自动改记忆。旧的 v1 回执仍可读。
 
-> 这是小鲸自用并处于试运行期的原型分支，不是上游的稳定发布版。没有安装或没有启用带 `daily/` 的 `dsh-soul-md` 时，插件仍可照旧只按扫描文本整理。
+## 工具
 
-## 如何安装和卸载
+- `memory_keeper`：`status`（官方联动状态、版本、下一拍、水位线、最近运行、当前快照、自有暂存库摘要、注入开关、最近错误）、`audit`（只读体检）、`receipt`（最近完成回执）、`test`（只跑确定性四步并出自检回执，不唤醒、不动水位线、不归档）、`test-delivery`（只测通道，不碰记忆）、`run`（手动真实整理，会唤醒模型、可能改长期记忆）、`confirm-curation`（**只供整理会话**显式确认本批）。
+- `memory_daily_append`：追加一条白天原始暂存，参数 `content`、可选 `section`、`topic`、`sessionId`。返回编号、日期、文件路径、字节数；空正文、伪装标记或超 `dailyMaxBytes`（默认 1 MiB）拒绝写入。
+- `memory_daily_read`：按 `date`（YYYY-MM-DD，默认当前热稿日）读原文；可选 `entryId` 只读某条、`maxChars`/`maxEntries` 限长。坏日期返回错误，不越目录读取。
+
+## 配置
+
+在 profile 的 `cordis.patch.yml` 的 `memory-keeper` 条目下配置。本机现行只设了 `timezone: America/Toronto`、`hour: 23`、`minute: 30`；其余走默认或 profile 里的显式值。
+
+- 通用：`workspace`（默认 `DSH_WORKSPACE` 或 `D:\DSH_DATA`）、`timezone`（`America/Toronto`）、`hour`/`minute`（代码缺省 03:00，本机 23:30）、`scanHours`（24）、`maxAttempts`（3）、`retryDelayMinutes`（15）、`sessionTitle`（记忆整理）、`maxReports`（30）、`coreWarnBytes`、`topicWarnBytes`、`nodePath`、`powershellPath`。
+- 路径默认：`stateDir=<workspace>\03-工具\记忆维护`；`dailyDir=<stateDir>\daily`；`dailyArchiveDir=<dailyDir>\archive`；`dailyLedgerDir=<stateDir>\daily-ledger`；`reportsDir=<stateDir>\reports`；`corePath=%USERPROFILE%\.dsh\soul-md\memory\global\core.md`，`topicsDir` 是 core 同级的 `topics`。可用 `dailyDir`、`dailyArchiveDir`、`dailyLedgerDir`、`dailyMaxBytes`（1048576）、`dailyInjectMaxChars`（3200，0 关闭）、`dailyInjectOrder`（0.51）、`corePath`、`topicsDir`、`reportsDir`、`scripts.backup/index/dailyCheck/scan`、`scanOut`、`indexOut`、`selectedPath`、`backupDir`、`manifestFile` 覆盖。
+- **官方插件要求**：profile 里启用 `dsh-soul-md` `0.18.x`，且 `configEditor` 能读到包信息与 `memory.dir`（或可从 `DSH_HOME` 推导）。不满足时 `status` 会报 `官方联动：…` 的原因。
+
+## 安装与卸载
 
 **安装**
 
-1. 准备 DSH 桌面端（本版要求 `^0.3.0-rc.4`）与 Node.js 20.18+；插件自身无第三方 npm 依赖。
-2. 克隆到本地：
-
-   ```powershell
-   git clone https://github.com/jia-silence/dsh-memory-keeper.git
-   ```
-
-3. 在 DSH 插件管理里把这个本地目录作为 bundle 安装并启用；手工方式是在 profile 的 `package.json` 的 `dependencies` 里加入 `"dsh-memory-keeper": "file:D:/你的路径/dsh-memory-keeper"` 并启用该 bundle。
-4. 在 profile 的 `cordis.patch.yml` 里按需配置 `memory-keeper` 的 `config`：`workspace`、`timezone`、`hour`、`minute`、`scanHours`、`maxAttempts`、`retryDelayMinutes`、`sessionTitle`，以及 `corePath`、`topicsDir`、`dailyDir`、`dailyArchiveDir`、`reportsDir`、`scripts.backup/index/dailyCheck/scan` 等路径。省略时：`workspace` 取 `DSH_WORKSPACE` 再退回 `D:\DSH_DATA`，定时默认 03:00 America/Toronto，核心记忆默认 `%USERPROFILE%\.dsh\soul-md\memory\global\core.md`，`dailyDir` / `dailyArchiveDir` 默认是 core 同级的 `daily` / `archive` 目录，状态与回执放在 `<workspace>\03-工具\记忆维护\`，四个脚本默认取该工作区里既有的备份/索引/自检/扫描脚本。第一次启用只记当前水位线，不补跑已过的拍。
-5. 重启或重载插件，确认工具列表里出现 `memory_keeper`。建议先用只读的 `status` / `audit` 检查配置，再用 `test` 验证确定性四步（它会真实刷新备份、索引、自检日志与扫描文件，但不会唤醒模型或改记忆内容）。
+1. DSH 桌面端（`dsh` 引擎 `^0.3.0-rc.4`）与 Node.js 20.18+；插件无第三方 npm 依赖，并依赖官方 `dsh-soul-md@0.18.x`。
+2. 克隆或本地链接到本目录：`git clone https://github.com/jia-silence/dsh-memory-keeper.git`；开发时可在 profile 的 `package.json` `dependencies` 写 `"dsh-memory-keeper": "link:D:/你的路径/dsh-memory-keeper"`，并把 `dsh-memory-keeper` 加入 `dsh.profile.bundles`、在 `cordis.patch.yml` 里启用 `memory-keeper` 条目。
+3. 重载/重启 DSH 后确认工具列表出现 `memory_keeper`、`memory_daily_append`、`memory_daily_read`。先看 `memory_keeper status`（只读）确认版本、官方联动、自有库与注入；`test` 会真实刷新备份/索引/自检/扫描文件但不碰记忆。
+4. 首次启动若状态里没有 `lastHandledSlot`，只记当前水位线，不补跑安装前已过的拍。升级自 v1 时保留原有 `state.json`：`lastHandledSlot`、`sessionId`、历史 `lastReceipt` 继续有效；v1 的旧日暂存文件不会被自动归档。
 
 **卸载**
 
-1. 在 DSH 插件管理里停用并移除 `dsh-memory-keeper`（手工安装则从 profile 的依赖与 bundle 列表里去掉），重启 DSH。
-2. 删除克隆下来的插件目录。
-3. 可选：删除 `<workspace>\03-工具\记忆维护\` 下的 `state.json`、`runs.jsonl`、`reports\` 以清掉本插件的状态、日志和回执。卸载不会删除记忆文件（`core.md`、`topics/`）、扫描输出或备份，需要的话请自行处理。
+1. 在 DSH 插件管理里停用并移除 `dsh-memory-keeper`（或从 profile 依赖/bundle 去掉），重启 DSH。
+2. 可选：删除本插件目录。
+3. 卸载不会动官方长期记忆（`core.md`、`topics/`）。keeper 自己的 `<workspace>\03-工具\记忆维护\daily\`、`daily-ledger\`、`state.json`、`runs.jsonl`、`reports\` 也不会被自动删除，确认不再需要后自行处理；`archive\` 是已整理粗稿的留档，不是遗忘。
+
+## 测试
+
+```powershell
+npm test   # node --test test/core.test.mjs test/daily.test.mjs test/official.test.mjs test/daily-runreal.test.mjs
+```
+
+- `core.test.mjs`：调度/补跑/回退、四步解析、快照体检、提示词、回执、v1 状态兼容。
+- `daily.test.mjs`：自有库只追加、编号/指纹/账本、旧格式导入、注入截断、确认门控、归档校验、边界。
+- `official.test.mjs`：官方插件发现、版本/路径校验、停手原因。
+- `daily-runreal.test.mjs`：隔离沙箱端到端；假官方包 + 假会话控制器走真实 `runReal`/`confirmCuration`/`finalizePendingReceipt`/`apply`，验证投递带批次号、未确认不归档、他人不能确认、原文字节不变、归档与回执、幂等、注入动态读、零材料不唤醒、联动失败零副作用。
+
+## 版本说明
+
+- **2.0.0**：并入 `dsh-soul-md-staging` 的白天暂存能力为 keeper 自有库；官方 `dsh-soul-md` 可保持原样；新增注入、显式确认门控、自有 archive/ledger；删除旧 `daily-staging.js`。旧的 1.1.0-daily.1 原型依赖改过的 `dsh-soul-md` 分支，已退役。
+
+MIT License。

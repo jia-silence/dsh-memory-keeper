@@ -67,16 +67,24 @@ try {
   check('子进程执行与输出解码', () => { assert.equal(r.code, 0); assert.equal(r.stdout.trim(), 'child-ok'); });
   const r2 = await _internals.runChild(process.execPath, ['-e', 'console.error("boom"); process.exit(3)'], { cwd: tmp });
   check('子进程非零退出', () => { assert.equal(r2.code, 3); assert.ok(r2.stderr.includes('boom')); });
-  // 整理回执收尾：专用会话还忙时绝不落回执；空闲后消费 pendingReceipt、落盘真实差异并只写一次。
+  // v2 收尾门控：未确认绝不归档/写完成回执；已确认但会话忙也等；空闲后才消费 pendingReceipt 并只写一次。
   let busy = true;
   const fakeCtx = { get: (name) => name === 'sessionController' ? { state: async () => ({ running: busy, queue: [] }) } : undefined };
   const beforePending = s1;
-  saveStateFile(memCfg.stateFile, { lastHandledSlot: '2026-12-22 03:00', sessionId: 's-fake', lastRun: { status: 'delivered' }, pendingReceipt: { slot: '2026-12-22 03:00', sessionId: 's-fake', at: Date.now() - 10000, before: beforePending } });
+  const pendingReceipt = { batchId: 'mb-test-1', slot: '2026-12-22 03:00', sessionId: 's-fake', at: Date.now() - 10000, before: beforePending, dailyFiles: [], confirmedAt: null };
+  saveStateFile(memCfg.stateFile, { lastHandledSlot: '2026-12-22 03:00', sessionId: 's-fake', lastRun: { status: 'delivered' }, pendingReceipt });
+  busy = false;
+  const unconfirmed = await _internals.finalizePendingReceipt(fakeCtx, memCfg, {}, undefined);
+  check('回执收尾：未显式确认时即使空闲也不落盘', () => { assert.equal(unconfirmed, null); assert.ok(loadStateFile(memCfg.stateFile).state.pendingReceipt); assert.equal(loadStateFile(memCfg.stateFile).state.lastReceipt, undefined); });
+  pendingReceipt.confirmedAt = new Date().toISOString();
+  pendingReceipt.confirmationSummary = '本批无需改动';
+  saveStateFile(memCfg.stateFile, { lastHandledSlot: '2026-12-22 03:00', sessionId: 's-fake', lastRun: { status: 'delivered' }, pendingReceipt });
+  busy = true;
   const stillBusy = await _internals.finalizePendingReceipt(fakeCtx, memCfg, {}, undefined);
-  check('回执收尾：会话忙时不落盘', () => { assert.equal(stillBusy, null); assert.ok(loadStateFile(memCfg.stateFile).state.pendingReceipt); assert.equal(loadStateFile(memCfg.stateFile).state.lastReceipt, undefined); });
+  check('回执收尾：已确认但会话忙时不落盘', () => { assert.equal(stillBusy, null); assert.ok(loadStateFile(memCfg.stateFile).state.pendingReceipt); assert.equal(loadStateFile(memCfg.stateFile).state.lastReceipt, undefined); });
   busy = false;
   const finalReport = await _internals.finalizePendingReceipt(fakeCtx, memCfg, {}, undefined);
-  check('回执收尾：会话空闲后消费 pendingReceipt 并写回执', () => { assert.ok(finalReport); assert.equal(finalReport.kind, 'curation-receipt'); assert.equal(finalReport.diff.changed, true); assert.deepEqual(finalReport.diff.modified.sort(), ['core.md', 'topics/a.md']); const st = loadStateFile(memCfg.stateFile).state; assert.equal(st.pendingReceipt, undefined); assert.equal(st.lastReceipt.slot, '2026-12-22 03:00'); assert.equal(st.lastReceipt.report.md, finalReport.mdFile); assert.ok(fs.existsSync(finalReport.mdFile)); const md = fs.readFileSync(finalReport.mdFile, 'utf8'); assert.ok(md.includes('# 记忆维护回执 — curation-receipt')); assert.ok(md.includes('## 记忆快照')); assert.ok(md.includes('修改 core.md')); assert.ok(md.includes('新增 c.md')); assert.ok(md.includes('删除 big.md')); });
+  check('回执收尾：显式确认且空闲后消费 pendingReceipt 并写回执', () => { assert.ok(finalReport); assert.equal(finalReport.kind, 'curation-receipt'); assert.equal(finalReport.batchId, 'mb-test-1'); assert.equal(finalReport.curation.summary, '本批无需改动'); assert.equal(finalReport.diff.changed, true); assert.deepEqual(finalReport.diff.modified.sort(), ['core.md', 'topics/a.md']); const st = loadStateFile(memCfg.stateFile).state; assert.equal(st.pendingReceipt, undefined); assert.equal(st.lastReceipt.slot, '2026-12-22 03:00'); assert.equal(st.lastReceipt.curation.batchId, 'mb-test-1'); assert.equal(st.lastReceipt.report.md, finalReport.mdFile); assert.ok(fs.existsSync(finalReport.mdFile)); const md = fs.readFileSync(finalReport.mdFile, 'utf8'); assert.ok(md.includes('# 记忆维护回执 — curation-receipt')); assert.ok(md.includes('## 记忆快照')); assert.ok(md.includes('修改 core.md')); assert.ok(md.includes('新增 c.md')); assert.ok(md.includes('删除 big.md')); assert.ok(md.includes('整理会话确认')); });
   const again = await _internals.finalizePendingReceipt(fakeCtx, memCfg, {}, undefined);
   check('回执收尾：幂等，不重复写', () => { assert.equal(again, null); assert.equal(loadStateFile(memCfg.stateFile).state.lastReceipt.report.md, finalReport.mdFile); });
 } finally {

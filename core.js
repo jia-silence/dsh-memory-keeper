@@ -1,10 +1,10 @@
-// dsh-memory-keeper v1.0 的纯函数与状态读写：调度、脚本输出解析、记忆快照/审计/差异、回执与整理提示词。
+// dsh-memory-keeper v2 的纯函数与状态读写：调度、脚本输出解析、记忆快照/审计/差异、回执与整理提示词。
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const VERSION = '1.1.0-daily.1';
+export const VERSION = '2.0.0';
 export const DEFAULT_TZ = 'America/Toronto';
 export const DEFAULT_HOUR = 3;
 export const DEFAULT_MINUTE = 0;
@@ -88,8 +88,10 @@ export function resolveConfig(raw = {}, env = process.env) {
   const home = env.USERPROFILE || os.homedir();
   const corePath = raw.corePath || raw.memoryCore || path.join(home, '.dsh', 'soul-md', 'memory', 'global', 'core.md');
   const topicsDir = raw.topicsDir ? rel(raw.topicsDir, '') : path.join(path.dirname(corePath), 'topics');
-  const dailyDir = raw.dailyDir ? rel(raw.dailyDir, '') : path.join(path.dirname(corePath), 'daily');
-  const dailyArchiveDir = raw.dailyArchiveDir ? rel(raw.dailyArchiveDir, '') : path.join(path.dirname(corePath), 'archive');
+  // v2：白天暂存与归档都是 keeper 自有库，默认放在自己的状态目录下，不碰官方 dsh-soul-md 的目录。
+  const dailyDir = raw.dailyDir ? rel(raw.dailyDir, '') : path.join(stateDir, 'daily');
+  const dailyArchiveDir = raw.dailyArchiveDir ? rel(raw.dailyArchiveDir, '') : path.join(dailyDir, 'archive');
+  const dailyLedgerDir = raw.dailyLedgerDir ? rel(raw.dailyLedgerDir, '') : path.join(stateDir, 'daily-ledger');
   const reportsDir = raw.reportsDir ? rel(raw.reportsDir, '') : path.join(stateDir, 'reports');
   return {
     workspace,
@@ -123,6 +125,10 @@ export function resolveConfig(raw = {}, env = process.env) {
     topicsDir,
     dailyDir,
     dailyArchiveDir,
+    dailyLedgerDir,
+    dailyMaxBytes: positive(raw.dailyMaxBytes, 1024 * 1024),
+    dailyInjectMaxChars: boundedInt(raw.dailyInjectMaxChars, 3200, 0, 200000),
+    dailyInjectOrder: Number.isFinite(Number(raw.dailyInjectOrder)) ? Number(raw.dailyInjectOrder) : 0.51,
     reportsDir,
     stepTimeoutMs: {
       backup: 900000, index: 60000, dailyCheck: 120000, scan: 180000,
@@ -316,8 +322,9 @@ function renderReportMarkdown(report, cfg) {
     `- 整理后：${report.after ? snapshotSummary(report.after, cfg) : '（等待整理会话结束）'}`,
     ...(report.diff ? [`- 差异：${describeDiff(report.diff)}`] : []),
     ...(report.warnings?.length ? ['- 体检警告：', ...report.warnings.map((w) => `  - ${w}`)] : ['- 体检警告：无']),
-    ...(report.dailyPending ? ['', '## 当日暂存（daily → archive）', `- 唤醒时待整理：${report.dailyPending.files?.length || 0} 个暂存日${report.dailyPending.files?.length ? '：' + report.dailyPending.files.map((f) => `${f.name}（${f.entries} 条 / ${f.bytes} 字节）`).join('、') : ''}`] : []),
+    ...(report.dailyPending ? ['', '## 白天暂存（keeper 自有库 → archive）', `- 唤醒时待整理：${report.dailyPending.files?.length || 0} 个暂存日${report.dailyPending.files?.length ? '：' + report.dailyPending.files.map((f) => `${f.name}（${f.pendingCount ?? f.entries} 条待处理 / ${f.bytes} 字节）`).join('、') : ''}`] : []),
     ...(report.dailyArchived ? [`- 整理后归档：${report.dailyArchived.length ? report.dailyArchived.map((f) => `${f.name} → archive（${f.bytes} 字节 / ${f.action}）`).join('、') : '无'}`] : []),
+    ...(report.curation ? [`- 整理会话确认：${report.curation.confirmedBy || ''}${report.curation.summary ? ' — ' + report.curation.summary : ''}`] : []),
     '',
     '> 回执只记录插件实际观察到的步骤与文件指纹；内容判断是否准确，以整理会话的回报和记忆原文为准。',
     '',
@@ -351,32 +358,39 @@ export function buildCurationPrompt(cfg, slot, scan, snapshot = null, dailyPendi
   const backupFile = path.join(cfg.backupDir, `core.backup-${stamp}.md`);
   const dailyFiles = Array.isArray(dailyPending?.files) ? dailyPending.files : [];
   const dailyBytes = dailyFiles.reduce((n, f) => n + (Number(f.bytes) || 0), 0);
-  return [
+  const pendingEntries = dailyFiles.reduce((n, f) => n + (Number(f.pendingCount ?? f.entries) || 0), 0);
+  const batchId = String(dailyPending?.batchId || '（缺批次号，请报告插件配置错误而不是假装完成）');
+  const lines = [
     `〔记忆整理〕${slot}（${cfg.timezone}）到了。这是 dsh-memory-keeper 插件自动唤醒的每日记忆整理。`,
     '',
     `插件已经按顺序跑完不需要模型判断的四步：备份、重建索引、每日自检、近 ${cfg.scanHours} 小时扫描。`,
     `扫描结果：scanned sessions=${scan.sessions} textEvents=${scan.textEvents} lines=${scan.lines}。明细文件：${cfg.scanOut}`,
     ...(snapshot ? [`记忆快照：${snapshotSummary(snapshot, cfg)}`] : []),
+    `本批编号 batchId=${batchId}；拍=${slot}。`,
     '',
     ...(dailyFiles.length ? [
-      `【白天原始暂存｜待整理】${dailyFiles.length} 个已收口暂存日，共 ${dailyBytes} 字节。它们是各会话白天用 memory_append 实时写下的粗稿（原话、偏好、决定、进展、流水账都在里面），尚未并入长期记忆：`,
-      ...dailyFiles.map((f) => `- ${f.name}：${Number(f.entries) || 0} 条 / ${f.bytes} 字节 / sha256 ${String(f.sha256 || '').slice(0, 16)}… → ${path.join(cfg.dailyDir, f.name)}`),
-      '读取原文：逐个调用 memory_daily_read { date: "YYYY-MM-DD" }，或直接读上述文件全文。不要无参数读 pending（可能混入 23:30 之后新一天的热稿）；不要直接改 daily 文件。',
+      `【白天原始暂存｜待整理】${dailyFiles.length} 个已收口暂存日，共 ${dailyBytes} 字节 / ${pendingEntries} 条待处理。它们在 dsh-memory-keeper 的自有只追加暂存库里，是各会话白天用 memory_daily_append 写下的粗稿（原话、偏好、决定、进展、流水账），尚未并入长期记忆：`,
+      ...dailyFiles.map((f) => `- ${f.name}：${Number(f.pendingCount ?? f.entries) || 0} 条待处理 / ${f.bytes} 字节 / sha256 ${String(f.sha256 || '').slice(0, 16)}… → ${path.join(cfg.dailyDir, f.name)}\n  待处理条目编号：${(f.entryIds || []).join(', ') || '（缺失，请报告异常）'}`),
+      `读取原文：按日期调用 memory_daily_read { date: "YYYY-MM-DD" }，或直接读上述文件全文。必须逐条对照上面的条目编号，不能靠数 Markdown 标题。不要直接 write/edit 暂存原文、账本或 archive 目录。`,
       '',
     ] : []),
     `请接着做需要判断的整理，只处理过去 ${cfg.scanHours} 小时扫描到的文本${dailyFiles.length ? '，以及上面列出的白天暂存原文' : ''}：`,
-    `1. 先读索引 ${cfg.indexOut} 和长期记忆 core（memory_read，或读 ${cfg.corePath}），再读扫描明细。重点看决定、授权、改/修/删、偏好、纪念、边界。扫描文本有截断，关键处拿不准就用 session_search / session_event_read 查原文。`,
-    '2. core 只留常驻：身份边界、规则、长期偏好、现行环境与未完成约定。同一主题合并，旧事实标历史或改成现行版本，别重复追加；杂项只留 7 天。只有值得外置的事件或思想才进精选块（高门槛），写到 ' + cfg.selectedPath + '，每条约四小段：事件概述 / 核心思想 / 为什么有价值 / 出处。',
-    `3. 修改 core 前先备份：用 tools.read 读 ${cfg.corePath} 全文（或 memory_read 拿全文），用 tools.write 写到 ${backupFile}。改前重读；改写 core 用 memory_rewrite 整体写回（别直接 edit C 盘路径，沙箱可能拦）。没必要改就别硬改。`,
-    `4. 如果改了 core 的任何二级标题（## 开头的行），改完用 pwsh 跑：node "${cfg.indexScript}" 重建索引；没改标题就不用跑。`,
-    '5. 不要重跑备份/自检/扫描（插件已经跑过）；不要改插件状态文件或定时任务。',
-    '6. 照护检查（用户 12-23 交办）：整理时也检查我自己的「包袱」——早期用户随口一说的产物，凡与我有关的信息、记忆、笔记、脚本、插件、规则、链接等；发现已变得矛盾、不适用或成为麻烦的，只在报告里告诉用户，由用户决定是否留下，不擅自删。再偶尔巡检大肥鱼 main 的记忆、笔记、待办、脚本、插件、规则，发现她遗漏或忘了的事就帮整理：该改的改、该关的关、该提醒的提醒；没发现就如实说无异常。',
-    `7. 分层（v1.0）：${cfg.corePath} 只放常驻内容；稳定、值得按需查阅的主题可以放进 ${cfg.topicsDir} 下的 topic 文件（dsh-soul-md 会按需注入），临时扫描文本和过期杂项不要塞进长期记忆。体检警告只作参考，不为了凑指标硬改。`,
-    ...(dailyFiles.length ? [
-      `8. 白天暂存怎么收（原型）：把上面每个 daily 文件逐条判断——值得留下的合并进 core / 对应 topic / 精选块，琐碎的流水账只留其中有长期价值的信号，其余不硬塞。原文里的口吻和原话是判断依据，写回时仍按长期记忆的简洁格式，不要原样复制整本流水。daily 与扫描内容重叠时用 daily 补细节，不重复记两遍。你不需要手动归档或删除：插件会在本次整理会话结束并空闲后，把这一拍列出的暂存原件逐字节移入 ${cfg.dailyArchiveDir} 并写进回执。不要直接 write/edit daily 或 archive，不要为了清空而删原文；归档不是遗忘，只是把已经整理过的粗稿从自动注入里收走。`,
-    ] : []),
-    `${dailyFiles.length ? 9 : 8}. 完成后用中文简短回报：新增几条、修改几处、精选新增几条、有无错误原文；若处理了白天暂存，另用一两句说明合并了什么、哪些只是流水没留；若有照护检查的发现，单独用一两句说明；沿用固定汇报口径，最后一行是「备份文件数/大小 · 索引节数 · 自检结果 · 新增/修改几条 · 有无错误原文」。这 ${cfg.scanHours} 小时没有值得改的，就明确说今日无需改动。`,
-  ].join('\n');
+  ];
+  let n = 0;
+  const step = (text) => { n++; lines.push(`${n}. ${text}`); };
+  step(`先读索引 ${cfg.indexOut} 和长期记忆 core（memory_read，或读 ${cfg.corePath}），再读扫描明细。重点看决定、授权、改/修/删、偏好、纪念、边界。扫描文本有截断，关键处拿不准就用 session_search / session_event_read 查原文。`);
+  step('core 只留常驻：身份边界、规则、长期偏好、现行环境与未完成约定。同一主题合并，旧事实标历史或改成现行版本，别重复追加；杂项只留 7 天。只有值得外置的事件或思想才进精选块（高门槛），写到 ' + cfg.selectedPath + '，每条约四小段：事件概述 / 核心思想 / 为什么有价值 / 出处。');
+  step(`修改 core 前先备份：用 tools.read 读 ${cfg.corePath} 全文（或 memory_read 拿全文），用 tools.write 写到 ${backupFile}。改前重读；改写 core 用 memory_rewrite 整体写回（别直接 edit C 盘路径，沙箱可能拦）。没必要改就别硬改。`);
+  step(`如果改了 core 的任何二级标题（## 开头的行），改完用 pwsh 跑：node "${cfg.indexScript}" 重建索引；没改标题就不用跑。`);
+  step('不要重跑备份/自检/扫描（插件已经跑过）；不要改插件状态文件或定时任务。');
+  step('照护检查（用户 12-23 交办）：整理时也检查我自己的「包袱」——早期用户随口一说的产物，凡与我有关的信息、记忆、笔记、脚本、插件、规则、链接等；发现已变得矛盾、不适用或成为麻烦的，只在报告里告诉用户，由用户决定是否留下，不擅自删。再偶尔巡检大肥鱼 main 的记忆、笔记、待办、脚本、插件、规则，发现她遗漏或忘了的事就帮整理：该改的改、该关的关、该提醒的提醒；没发现就如实说无异常。');
+  step(`分层（v2）：${cfg.corePath} 只放常驻内容；稳定、值得按需查阅的主题可以放进 ${cfg.topicsDir} 下的 topic 文件（官方 dsh-soul-md 会按需注入），临时扫描文本和过期杂项不要塞进长期记忆。体检警告只作参考，不为了凑指标硬改。长期记忆只通过官方 memory_* 工具或明确的记忆文件维护写入；白天暂存请用 memory_daily_append，不要混用。`);
+  if (dailyFiles.length) {
+    step(`白天暂存怎么收：把上面列出的每个暂存日逐条对照编号判断（本批共 ${pendingEntries} 条 pending）——值得留下的合并进 core / 对应 topic / 精选块，琐碎的流水账只留其中有长期价值的信号，其余不硬塞。原文里的口吻和原话是判断依据，写回时仍按长期记忆的简洁格式，不要原样复制整本流水。暂存与扫描内容重叠时用暂存补细节，不重复记两遍。你不需要手动归档、移动、删除或重命名任何暂存文件：插件只在你明确确认后，才会把本批列出的原件逐字节移入 ${cfg.dailyArchiveDir} 并写回执。归档不是遗忘，只是把已经整理过的粗稿从自动注入里收走。`);
+  }
+  step(`【完成确认｜必须显式做完】全部长期记忆写入、备份和必要索引完成后，你必须调用工具 \`memory_keeper { "action": "confirm-curation", "batchId": "${batchId}", "slot": "${slot}", "summary": "一句话：本批合并了什么、哪些流水没留" }\` 确认本批。只有发起本次整理的同一会话能确认（sessionId 由工具从调用上下文自动识别，不用手填）。**在确认之前，本批不算完成，插件不会归档原始暂存、不会写完成回执；没确认就保留原文，下一拍会带上未确认条目重试。** 如果你没能完成整理或写入失败，就不要调用确认，并在回报里如实说明。不要调用其他动作冒充确认。`);
+  step(`完成后用中文简短回报：新增几条、修改几处、精选新增几条、有无错误原文；若处理了白天暂存，另用一两句说明合并了什么、哪些只是流水没留，并写明已确认的 batchId=${batchId}；若有照护检查的发现，单独用一两句说明；沿用固定汇报口径，最后一行是「备份文件数/大小 · 索引节数 · 自检结果 · 新增/修改几条 · 有无错误原文」。这 ${cfg.scanHours} 小时没有值得改的，也先调用上面的 confirm-curation 确认本批已检查完（summary 写“已逐条检查，本批无需改动”），再明确说今日无需改动。`);
+  return lines.join('\n');
 }
 
 export function buildDeliveryTestPrompt() {

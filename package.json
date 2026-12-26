@@ -1,11 +1,11 @@
 {
   "name": "dsh-memory-keeper",
-  "version": "1.1.0-daily.1",
-  "description": "小鲸的记忆整理：按 profile 配置每日定时备份、重建索引、每日自检、扫描近 24 小时会话，并整理 dsh-soul-md 的白天原始暂存（daily → core/topics，原文归档 archive）。只有扫到新文本或有待整理暂存才唤醒专用会话「记忆整理」；core/topics 内容指纹快照、体检警告与整理前后差异回执（reports/）。",
+  "version": "2.0.0",
+  "description": "小鲸的记忆暂存库与每日整理联动插件：白天用 memory_daily_append 只追加进自有暂存库并注入当日上下文，读取用 memory_daily_read；官方 dsh-soul-md（0.18.x）保持原样。按配置定时备份、重建索引、每日自检、扫描近 24 小时会话，只有扫到新文本或自有库有待整理暂存时唤醒专用会话；发起会话显式 confirm-curation 后才归档原文并写完成回执。",
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "test": "node --test test/core.test.mjs test/daily.test.mjs test/daily-runreal.test.mjs"
+    "test": "node --test test/core.test.mjs test/daily.test.mjs test/official.test.mjs test/daily-runreal.test.mjs"
   },
   "exports": {
     ".": "./index.js",
@@ -16,13 +16,15 @@
   "files": [
     "index.js",
     "core.js",
-    "daily-staging.js",
+    "daily-store.js",
+    "official.js",
     "cordis.patch.yml",
     "locale/en.json",
     "locale/zh.json",
     "icon.svg",
     "README.md",
     "README.en.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "dsh": {

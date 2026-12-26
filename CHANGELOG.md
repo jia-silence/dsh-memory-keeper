@@ -1,0 +1,19 @@
+# Changelog
+
+## 2.0.0 — 2026-12-26
+
+- 把 `dsh-soul-md-staging` 的白天暂存能力并入 keeper 自有库，官方 `dsh-soul-md` 保持原样（适配 0.18.x）。
+- 新增 `daily-store.js`：`daily\YYYY-MM-DD.md` 只追加原文，稳定编号 `kd-…` / 旧格式 `kl-…`，`daily-ledger\` 指纹账本，`pending → confirmed → archived`。
+- 新增 `memory_daily_append` / `memory_daily_read` 与当日未完暂存的 `systemPrompt` 动态注入（`dailyInjectMaxChars`，可关）。
+- 新增 `official.js`：经 DSH `configEditor` 只读检查官方插件的存在、启用、版本与记忆路径；缺失或不兼容时夜间整理停手、零唤醒、不推进水位线。
+- 新增显式确认门控：`memory_keeper { action: "confirm-curation" }` 只接受发起本批的会话；确认且该会话空闲后，才校验指纹、把原文字节移入自有 `archive/` 并写 `curation-receipt`；未确认/被改/指纹不符时保留 pending 重试。
+- 修复投递提示里批次号在生成后才分配的问题：现在先分配 `batchId`，提示、`pendingReceipt` 与确认共用同一个。
+- 退役并删除 `daily-staging.js`（旧版依赖被改过的 `dsh-soul-md` 分支）；旧版 1.1.0-daily.1 的 `state.json` 可直接继承。
+
+## 1.1.0-daily.1 — 2026-12-25
+
+- 白天原始暂存试运行原型：读取被改造的 `dsh-soul-md` 写出的 `daily/`，整理后归档；依赖非官方分支。
+
+## 1.0.0 — 2026-12-23
+
+- 每日定时确定性四步、失败重试与水位线、专用会话唤醒、记忆快照/体检、整理前后差异回执、`memory_keeper` 工具。
