@@ -14,6 +14,10 @@ import {
   parseIndexOutput, parseScanOutput, readManifest, fmtBytes, buildCurationPrompt, buildDeliveryTestPrompt,
   collectMemorySnapshot, auditSnapshot, diffSnapshots, describeDiff, snapshotSummary, writeReport,
 } from './core.js';
+import {
+  DAILY_TIMEZONE, DAILY_ROLLOVER_HOUR, DAILY_ROLLOVER_MINUTE,
+  listClosedDailyFiles, archiveDailyFiles, dailyPendingSummary,
+} from './daily-staging.js';
 
 export const name = 'memory-keeper';
 export const inject = ['tools'];
@@ -21,6 +25,17 @@ export const inject = ['tools'];
 const PLUGIN_TAG = 'dsh-memory-keeper';
 const MAX_OUTPUT_BYTES = 300_000;
 const activeChildren = new Set();
+
+function readPendingDaily(cfg, now = Date.now()) {
+  return listClosedDailyFiles(cfg.dailyDir, {
+    now, tz: cfg.timezone || DAILY_TIMEZONE,
+    rollHour: DAILY_ROLLOVER_HOUR, rollMin: DAILY_ROLLOVER_MINUTE,
+  });
+}
+
+function archivePendingDaily(cfg, listed) {
+  return archiveDailyFiles({ dailyDir: cfg.dailyDir, dailyArchiveDir: cfg.dailyArchiveDir }, listed);
+}
 
 function tail(s, n = 1400) {
   const t = String(s || '').trim();
@@ -280,12 +295,23 @@ async function finalizePendingReceipt(ctx, cfg, runtime, signal) {
   let busy = true;
   try { busy = await sessionBusy(ctx, pending.sessionId, signal); } catch { return null; }
   if (busy) return null;
+  let archived = [];
+  try { archived = archivePendingDaily(cfg, pending.dailyFiles || []); }
+  catch (err) {
+    runtime.lastError = `daily archive: ${String(err?.message ?? err).slice(0, 240)}`;
+    appendLog(cfg, { kind: 'daily-archive-failed', slot: pending.slot, error: runtime.lastError });
+    return null;
+  }
   const after = collectMemorySnapshot(cfg);
   const diff = diffSnapshots(pending.before, after);
   const warnings = auditSnapshot(after, cfg);
+  const dailyFields = {
+    ...(Array.isArray(pending.dailyFiles) && pending.dailyFiles.length ? { dailyPending: { files: pending.dailyFiles } } : {}),
+    ...(archived.length ? { dailyArchived: archived } : {}),
+  };
   const report = persistReport(cfg, runtime, {
     kind: 'curation-receipt', slot: pending.slot, sessionId: pending.sessionId, status: 'completed',
-    before: pending.before, after, diff, warnings,
+    before: pending.before, after, diff, warnings, ...dailyFields,
   });
   if (!report) return null;
   const fresh = loadStateFile(cfg.stateFile);
@@ -294,15 +320,18 @@ async function finalizePendingReceipt(ctx, cfg, runtime, signal) {
     at: new Date().toISOString(), slot: pending.slot, sessionId: pending.sessionId,
     report: { md: report.mdFile, json: report.jsonFile }, diff, warnings,
     snapshot: snapshotSummary(after, cfg),
+    ...(archived.length ? { dailyArchived: archived } : {}),
   };
   delete fresh.state.pendingReceipt;
   saveStateFile(cfg.stateFile, fresh.state);
-  appendLog(cfg, { kind: 'curation-receipt', slot: pending.slot, sessionId: pending.sessionId, diff, warnings, report: report.mdFile });
-  return { ...report, kind: 'curation-receipt', status: 'completed', diff, warnings, slot: pending.slot, sessionId: pending.sessionId };
+  appendLog(cfg, { kind: 'curation-receipt', slot: pending.slot, sessionId: pending.sessionId, diff, warnings, dailyArchived: archived, report: report.mdFile });
+  return { ...report, kind: 'curation-receipt', status: 'completed', diff, warnings, slot: pending.slot, sessionId: pending.sessionId, ...dailyFields };
 }
 
 async function runReal(ctx, cfg, runtime, opts, lifeSignal) {
   const trigger = opts.trigger === 'manual' ? 'manual' : 'auto';
+  // 仅测试可注入时钟；正常调用始终取真实时间。
+  const clockNow = Number.isFinite(opts.now) ? opts.now : Date.now();
   const lock = acquireLock(cfg);
   if (!lock.ok) return { ok: false, busy: true, text: `没跑：${lock.error}` };
   try {
@@ -312,7 +341,7 @@ async function runReal(ctx, cfg, runtime, opts, lifeSignal) {
     if (!state.lastHandledSlot) return { ok: false, text: '水位线未初始化（先调用 status 或重启插件）' };
     let slot, attempt;
     if (trigger === 'auto') {
-      const due = computeDue(state, Date.now(), cfg);
+      const due = computeDue(state, clockNow, cfg);
       if (!due.due) return { ok: true, skipped: true, text: `现在不该跑：${due.reason}` };
       slot = due.slot; attempt = due.attempt;
       if (slot <= state.lastHandledSlot) return { ok: true, skipped: true, text: '这一拍已处理过' };
@@ -338,7 +367,9 @@ async function runReal(ctx, cfg, runtime, opts, lifeSignal) {
       return { ok: false, sessionId: state.sessionId || '', text: `记忆整理失败：${error}\n${stepsText(pipe.steps)}\n${more}${report ? '\n回执：' + report.mdFile : ''}` };
     };
     if (!pipe.ok) return await scheduleFailure(pipe.error);
-    if (pipe.scan.textEvents <= 0) {
+    const daily = readPendingDaily(cfg, clockNow);
+    if (daily.error) return await scheduleFailure(`读取白天暂存目录失败：${daily.error}`);
+    if (pipe.scan.textEvents <= 0 && daily.files.length === 0) {
       const afterSnap = collectMemorySnapshot(cfg);
       const report = persistReport(cfg, runtime, {
         kind: 'run', slot, trigger, status: 'no-new-material', steps: pipe.steps, scan: pipe.scan,
@@ -355,7 +386,7 @@ async function runReal(ctx, cfg, runtime, opts, lifeSignal) {
       sessionId = await ensureSession(ctx, cfg, state.sessionId, lifeSignal);
       state.sessionId = sessionId;
       if (await sessionBusy(ctx, sessionId, lifeSignal)) throw new Error('专用会话还在忙（上一条没处理完），稍后再送');
-      const text = buildCurationPrompt(cfg, slot, pipe.scan, beforeSnap);
+      const text = buildCurationPrompt(cfg, slot, pipe.scan, beforeSnap, daily);
       await ctx.get('sessionController').prompt({ sessionId, content: [{ type: 'text', text }], requestId: randomUUID() }, combineSignals(20000, lifeSignal));
     } catch (err) {
       if (lifeSignal?.aborted) {
@@ -366,14 +397,14 @@ async function runReal(ctx, cfg, runtime, opts, lifeSignal) {
     }
     const deliveredReport = persistReport(cfg, runtime, {
       kind: 'run', slot, trigger, status: 'delivered', sessionId, steps: pipe.steps, scan: pipe.scan,
-      before: beforeSnap, after: null, warnings: auditSnapshot(beforeSnap, cfg),
+      before: beforeSnap, after: null, warnings: auditSnapshot(beforeSnap, cfg), dailyPending: daily,
     });
     state.lastHandledSlot = slot; state.retry = null; state.sessionId = sessionId;
-    state.lastRun = { at: new Date().toISOString(), trigger, slot, attempt, status: 'delivered', sessionId, steps: pipe.steps, scan: pipe.scan, report: deliveredReport ? { md: deliveredReport.mdFile, json: deliveredReport.jsonFile } : null, before: beforeSnap };
-    state.pendingReceipt = { slot, sessionId, at: Date.now(), before: beforeSnap };
+    state.lastRun = { at: new Date().toISOString(), trigger, slot, attempt, status: 'delivered', sessionId, steps: pipe.steps, scan: pipe.scan, report: deliveredReport ? { md: deliveredReport.mdFile, json: deliveredReport.jsonFile } : null, before: beforeSnap, dailyPending: daily };
+    state.pendingReceipt = { slot, sessionId, at: clockNow, before: beforeSnap, dailyFiles: daily.files };
     saveStateFile(cfg.stateFile, state);
-    appendLog(cfg, { kind: 'run-done', trigger, slot, attempt, status: 'delivered', sessionId, scan: pipe.scan });
-    return { ok: true, delivered: true, sessionId, text: `记忆整理 ${slot} 已把整理任务投给「${cfg.sessionTitle}」会话（${sessionId}）。\n${stepsText(pipe.steps)}\n扫描：${pipe.scan.sessions} 会话 / ${pipe.scan.textEvents} 条文本 → ${cfg.scanOut}\n记忆快照：${snapshotSummary(beforeSnap, cfg)}\n回执：${deliveredReport ? deliveredReport.mdFile : '（写入失败，见日志）'}。整理完成后会自动生成前后差异回执。` };
+    appendLog(cfg, { kind: 'run-done', trigger, slot, attempt, status: 'delivered', sessionId, scan: pipe.scan, dailyPending: daily.files.map((f) => f.name) });
+    return { ok: true, delivered: true, sessionId, text: `记忆整理 ${slot} 已把整理任务投给「${cfg.sessionTitle}」会话（${sessionId}）。\n${stepsText(pipe.steps)}\n扫描：${pipe.scan.sessions} 会话 / ${pipe.scan.textEvents} 条文本 → ${cfg.scanOut}\n白天暂存：${dailyPendingSummary(daily)}。\n记忆快照：${snapshotSummary(beforeSnap, cfg)}\n回执：${deliveredReport ? deliveredReport.mdFile : '（写入失败，见日志）'}。整理完成后会自动生成前后差异回执，并把这一拍读取过的暂存原件移入 archive。` };
   } finally {
     releaseLock(cfg, lock.token);
   }
@@ -467,12 +498,15 @@ function statusSummary(cfg, runtime) {
   if (state.lastTest?.steps?.length) lines.push(`  自检步骤：\n${stepsText(state.lastTest.steps)}`);
   lines.push(`最近投递测试：${state.lastDeliveryTest ? `${state.lastDeliveryTest.at} ${state.lastDeliveryTest.ok ? '已投递' : '失败'} session=${state.lastDeliveryTest.sessionId || ''}${state.lastDeliveryTest.error ? ' error=' + tail(state.lastDeliveryTest.error, 240) : ''}` : '尚未'}`);
   lines.push(`当前记忆快照：${snapshotSummary(liveSnap, cfg)}`);
+  const daily = readPendingDaily(cfg);
+  lines.push(`白天暂存（soul-md daily）：${dailyPendingSummary(daily)}${daily.error ? `；读取异常：${daily.error}` : ''}`);
   if (state.pendingReceipt?.before) {
     lines.push(`整理回执：等待专用会话 ${state.pendingReceipt.sessionId} 结束；相对 ${new Date(state.pendingReceipt.at).toISOString()} 唤醒前，当前文件变化（可能仍在整理中）：${describeDiff(diffSnapshots(state.pendingReceipt.before, liveSnap))}`);
   }
   if (state.lastReceipt) {
     const r = state.lastReceipt;
     lines.push(`最近整理回执：${r.at} slot=${r.slot} ${describeDiff(r.diff)}\n  回执文件：${r.report?.md || '（无）'}${r.warnings?.length ? '\n  体检警告：' + r.warnings.join('；') : ''}`);
+    if (r.dailyArchived?.length) lines.push(`  已归档暂存：${r.dailyArchived.map((f) => `${f.name}（${f.bytes} 字节 / ${f.action}）`).join('、')}`);
   }
   lines.push(`回执目录：${cfg.reportsDir}`);
   lines.push(`状态文件：${cfg.stateFile}${loaded.error ? '（读取异常：' + loaded.error + '）' : ''}`);
@@ -533,7 +567,7 @@ export function apply(ctx, config) {
 
   ctx.tools.register({
     name: 'memory_keeper',
-    description: '记忆整理插件（dsh-memory-keeper）v1.0：按配置的时间（当前 profile 为每日 23:30 America/Toronto）自动跑备份→重建索引→每日自检→近 N 小时扫描，只有扫描到新文本才唤醒专用会话「记忆整理」；对 core.md 与 topics/*.md 做内容指纹快照、体检警告，并在整理会话结束后落盘前后差异回执到 reports/（不改写记忆内容）。action=status 看下一拍/水位线/上次运行/当前记忆快照/回执；action=audit 只读体检 core/topics（不跑脚本、不写状态）；action=receipt 看最近一次整理回执；action=test 只跑确定性四步验证流程，不唤醒模型、不改水位线（会真实刷新备份/索引/自检日志/扫描文件）；action=test-delivery 只向专用会话发一条“不改任何记忆，只回复通道已连通”的投递测试；action=run 手动真实整理（会唤醒模型、可能改记忆，测试时别用）。',
+    description: '记忆整理插件（dsh-memory-keeper）v1.1.0-daily.1 原型：按配置的时间（当前 profile 为每日 23:30 America/Toronto）自动跑备份→重建索引→每日自检→近 N 小时扫描；若扫描到新文本，或 dsh-soul-md 有已收口的白天原始暂存（daily/*.md），就唤醒专用会话「记忆整理」把扫描与暂存原文合并进 core/topics；等会话空闲后再对 core/topics 拍指纹、生成前后差异回执，并把这一拍已整理的暂存原件移入 archive/（原文保留）。action=status 看下一拍/水位线/待整理暂存/最近回执；action=audit 只读体检 core/topics；action=receipt 看最近回执；action=test 只跑确定性四步（不唤醒模型、不改水位线、不归档暂存）；action=test-delivery 只测专用会话投递通道；action=run 手动真实整理（会唤醒模型、可能改记忆，慎用）。',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: { action: { type: 'string', enum: ACTIONS, description: '默认 status。' } },
@@ -590,4 +624,5 @@ export function apply(ctx, config) {
 export const _internals = {
   computeDue, latestDueSlot, nextDueAt, resolveConfig, buildCurationPrompt, runPipeline, runChild, resolveNode,
   collectMemorySnapshot, auditSnapshot, diffSnapshots, describeDiff, snapshotSummary, writeReport, finalizePendingReceipt,
+  readPendingDaily, archivePendingDaily, runReal,
 };

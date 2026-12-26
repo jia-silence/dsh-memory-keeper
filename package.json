@@ -1,9 +1,12 @@
 {
   "name": "dsh-memory-keeper",
-  "version": "1.0.0",
-  "description": "小鲸的记忆整理：按 profile 配置每日定时备份、重建索引、每日自检、扫描近 24 小时会话；只有扫到新文本才唤醒专用会话「记忆整理」。v1.0 新增 core/topics 内容指纹快照、分层体检警告，以及整理前后的差异回执（reports/）。",
+  "version": "1.1.0-daily.1",
+  "description": "小鲸的记忆整理：按 profile 配置每日定时备份、重建索引、每日自检、扫描近 24 小时会话，并整理 dsh-soul-md 的白天原始暂存（daily → core/topics，原文归档 archive）。只有扫到新文本或有待整理暂存才唤醒专用会话「记忆整理」；core/topics 内容指纹快照、体检警告与整理前后差异回执（reports/）。",
   "type": "module",
   "main": "index.js",
+  "scripts": {
+    "test": "node --test test/core.test.mjs test/daily.test.mjs test/daily-runreal.test.mjs"
+  },
   "exports": {
     ".": "./index.js",
     "./package.json": "./package.json",
@@ -13,6 +16,7 @@
   "files": [
     "index.js",
     "core.js",
+    "daily-staging.js",
     "cordis.patch.yml",
     "locale/en.json",
     "locale/zh.json",
