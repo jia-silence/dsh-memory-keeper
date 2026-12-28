@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory-keeper",
-  "version": "2.0.0",
+  "version": "2.0.4",
   "description": "小鲸的记忆暂存库与每日整理联动插件：白天用 memory_daily_append 只追加进自有暂存库并注入当日上下文，读取用 memory_daily_read；官方 dsh-soul-md（0.18.x）保持原样。按配置定时备份、重建索引、每日自检、扫描近 24 小时会话，只有扫到新文本或自有库有待整理暂存时唤醒专用会话；发起会话显式 confirm-curation 后才归档原文并写完成回执。",
   "type": "module",
   "main": "index.js",
@@ -35,6 +35,22 @@
   "engines": {
     "node": ">=20.18",
     "dsh": "^0.4.0-rc.1"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "memory",
+    "memory-curation",
+    "daily-notes"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jia-silence/dsh-memory-keeper.git"
+  },
+  "homepage": "https://github.com/jia-silence/dsh-memory-keeper#readme",
+  "bugs": {
+    "url": "https://github.com/jia-silence/dsh-memory-keeper/issues"
   },
   "license": "MIT"
 }

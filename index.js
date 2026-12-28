@@ -27,8 +27,15 @@ const PLUGIN_TAG = 'dsh-memory-keeper';
 const MAX_OUTPUT_BYTES = 300_000;
 const activeChildren = new Set();
 
-function readPendingDaily(cfg, now = Date.now()) {
-  return listDailyStore(cfg, { now });
+function readPendingDaily(cfg, now = Date.now(), { includeHot = false } = {}) {
+  const daily = listDailyStore(cfg, { now });
+  // 手动提前整理（例如白天验收或晚间提前收口）时，把今天尚未归档的热稿作为一个暂存日纳入本批。
+  // 自动整理仍只取已收口日期，避免白天热稿被提前归档后当天后续条目失去同批归属。
+  if (includeHot && daily.active && daily.active.pendingCount > 0
+    && !daily.files.some((f) => f.date === daily.active.date)) {
+    daily.files = [...daily.files, daily.active];
+  }
+  return daily;
 }
 
 function callingSessionId(exec) {
@@ -280,8 +287,10 @@ async function sessionBusy(ctx, sessionId, signal) {
   const sc = ctx.get('sessionController');
   if (!sc || typeof sc.state !== 'function') return false;
   const st = await sc.state({ sessionId }, combineSignals(15000, signal));
-  const queued = Array.isArray(st?.queue) ? st.queue.length : 0;
-  return Boolean(st && (st.running || queued > 0));
+  // 以真实运行状态为准。用户中途切换权限模式时，控制面会把一条“策略已变更”的 notice
+  // 留在已中止会话的 next-step 收件箱里；它不算未完成的整理，下一次投递会一并被消费，
+  // 不能因此把专用会话永久判忙。
+  return Boolean(st && st.running);
 }
 
 /**
@@ -417,7 +426,7 @@ async function runReal(ctx, cfg, runtime, opts, lifeSignal) {
     let pipe = { ok: false, steps: [], scan: null, error: '' };
     const scheduleFailure = async (error) => {
       const nextAt = new Date(Date.now() + cfg.retryDelayMinutes * 60000 * Math.max(1, attempt)).toISOString();
-      state.retry = { slot, attempts: attempt, nextAt, lastError: error.slice(0, 500) };
+      state.retry = { slot, attempts: attempt, nextAt, lastError: error.slice(0, 500), trigger };
       const report = persistReport(cfg, runtime, { kind: 'run', slot, trigger, status: 'failed', error, steps: pipe.steps || [], scan: pipe.scan || null, before: beforeSnap });
       state.lastRun = { at: new Date().toISOString(), trigger, slot, attempt, status: 'failed', error, steps: pipe.steps || [], report: report ? { md: report.mdFile, json: report.jsonFile } : null };
       saveStateFile(cfg.stateFile, state);
@@ -435,7 +444,8 @@ async function runReal(ctx, cfg, runtime, opts, lifeSignal) {
       return { ok: false, aborted: true, text: '插件卸载/重载，本次运行已中止；水位线未推进，下次会重跑。' };
     }
     if (!pipe.ok) return await scheduleFailure(pipe.error);
-    const daily = readPendingDaily(cfg, clockNow);
+    const manualRetry = trigger === 'auto' && state.retry?.slot === slot && state.retry?.trigger === 'manual';
+    const daily = readPendingDaily(cfg, clockNow, { includeHot: trigger === 'manual' || manualRetry });
     if (daily.error) return await scheduleFailure(`读取白天暂存目录失败：${daily.error}`);
     if (pipe.scan.textEvents <= 0 && daily.files.length === 0) {
       const afterSnap = collectMemorySnapshot(cfg);
@@ -642,7 +652,7 @@ function registerTools(ctx, cfg, runtime) {
       properties: {
         action: { type: 'string', enum: ACTIONS, description: '默认 status。' },
         batchId: { type: 'string', description: '仅 confirm-curation：整理提示里给出的本批编号。' },
-        slot: { type: 'string', description: '仅 confirm-curation：可选核对，拍（如 2026-12-26 23:30）。' },
+        slot: { type: 'string', description: 'confirm-curation：可选核对，拍（如 2026-12-26 23:30）；run：手动整理时可选指定要记入的拍（如 2026-12-27 23:30），默认取最近已到的一拍。' },
         summary: { type: 'string', description: '仅 confirm-curation：一句话说明本批合并了什么、哪些流水没留。' },
       },
     },
@@ -693,7 +703,16 @@ function registerTools(ctx, cfg, runtime) {
         let r;
         if (action === 'test') r = await withBusy(runtime, () => runTest(cfg, runtime, runtime.signal));
         else if (action === 'test-delivery') r = await withBusy(runtime, () => runDeliveryTest(ctx, cfg, runtime, runtime.signal));
-        else r = await withBusy(runtime, () => runReal(ctx, cfg, runtime, { trigger: 'manual' }, runtime.signal));
+        else {
+          let slot;
+          if (typeof args?.slot === 'string' && args.slot.trim()) {
+            slot = args.slot.trim();
+            if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(slot)) {
+              return { ok: false, text: `手动整理的 slot 格式应为 YYYY-MM-DD HH:mm，收到：${slot}；未运行、未改任何文件。`, sessionId: '' };
+            }
+          }
+          r = await withBusy(runtime, () => runReal(ctx, cfg, runtime, { trigger: 'manual', slot }, runtime.signal));
+        }
         return { ok: Boolean(r?.ok), text: String(r?.text || ''), sessionId: String(r?.sessionId || '') };
       } catch (err) {
         runtime.lastError = String(err?.message ?? err).slice(0, 400);
