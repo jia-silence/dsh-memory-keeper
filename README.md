@@ -1,6 +1,6 @@
 # dsh-memory-keeper
 
-[English](README.en.md) · 当前版本 2.0.5
+[English](README.en.md) · 当前版本 2.1.0
 
 ## 功能简介
 
@@ -14,6 +14,7 @@
 - **唤醒条件与整理**：扫描窗口有新文本，或 keeper 自有库有已收口（日期早于当前热稿日）且仍有 `pending` 条目的暂存日，才唤醒专用会话「记忆整理」。两者都没有只记 `no-new-material`，不花生成额度。整理任务附扫描结果、长期记忆快照、待整理暂存日/编号/批次号，要求只用官方 `memory_*` 或记忆文件写长期记忆，逐条对照编号合并，不重复记两遍，不改暂存原文或账本。
 - **显式确认门控**：投递后记 `pendingReceipt`（批次号、发起会话、待归档文件指纹）。整理会话全部完工后必须调用 `memory_keeper { action: "confirm-curation", batchId, slot, summary }`；只有发起本批的同一会话能确认。确认只给账本条目和 pending 盖章，**必须等该会话空闲后**插件才校验原文指纹、把整份原文逐字节移入 `daily\archive\`，再拍整理后快照，写完成回执并清 pending。模型停了却没确认、原文投递后被改、指纹不符：都不归档、不写完成回执，保留待下一拍重试。归档是移动原件而非删除，未确认的条目不归档。
 - **回执与体检**：`curation-receipt` 回执含整理前后差异（新增/修改/删除、总字节、core 行数）、体检警告、本批暂存从哪移到哪及其指纹、整理会话的确认摘要；JSON/Markdown/latest 写在 `reports/`，默认留最近 30 份。core 超 64 KB、单 topic 超 32 KB、core 二级标题重复只给警告，不自动改记忆。旧的 v1 回执仍可读。
+- **插件详情页状态与设置（v2.1）**：在 DSH 插件详情页里显示运行状态（下一拍、水位线、待执行/重试、专用会话、最近正式运行与每步结果、最近自检/投递测试、待确认批次、最近回执、记忆快照、白天暂存与注入开关）、环境自检清单（官方联动、工作区、四支脚本、备份清单、状态文件、core 是否存在，缺项直接给出路径与修复提示），并允许修改 5 个常用设置：`timezone`、`hour`/`minute`、`scanHours`、`dailyInjectMaxChars`。保存走 DSH `configEditor` 并重启插件，页面随后自动刷新；页面只读状态、改设置，不触发整理、不唤醒模型、不回传任何密钥。其余高级项仍在 profile 配置里改。
 
 ## 工具
 
@@ -23,7 +24,7 @@
 
 ## 配置
 
-在 profile 的 `cordis.patch.yml` 的 `memory-keeper` 条目下配置。按需设置 `workspace`、`timezone`、`hour`、`minute`、`sessionTitle` 等；未设置的项走默认值。
+在 profile 的 `cordis.patch.yml` 的 `memory-keeper` 条目下配置。按需设置 `workspace`、`timezone`、`hour`、`minute`、`sessionTitle` 等；未设置的项走默认值。常用的时区/时间/扫描窗口/注入上限也可以直接在插件详情页里改（等价于写同一份配置，保存后插件重启）。
 
 - 通用：`workspace`（取配置值，其次环境变量 `DSH_WORKSPACE`，都没有时退回作者的 `D:\DSH_DATA`，其他目录请显式配置）、`timezone`（默认 `America/Toronto`）、`hour`/`minute`（代码缺省 03:00，可按需设 23:30 等）、`scanHours`（24）、`maxAttempts`（3）、`retryDelayMinutes`（15）、`sessionTitle`（记忆整理）、`maxReports`（30）、`coreWarnBytes`、`topicWarnBytes`、`nodePath`、`powershellPath`。
 - 路径默认：`stateDir=<workspace>\03-工具\记忆维护`；`dailyDir=<stateDir>\daily`；`dailyArchiveDir=<dailyDir>\archive`；`dailyLedgerDir=<stateDir>\daily-ledger`；`reportsDir=<stateDir>\reports`；`corePath=%USERPROFILE%\.dsh\soul-md\memory\global\core.md`，`topicsDir` 是 core 同级的 `topics`。可用 `dailyDir`、`dailyArchiveDir`、`dailyLedgerDir`、`dailyMaxBytes`（1048576）、`dailyInjectMaxChars`（3200，0 关闭）、`dailyInjectOrder`（0.51）、`corePath`、`topicsDir`、`reportsDir`、`scripts.backup/index/dailyCheck/scan`、`scanOut`、`indexOut`、`selectedPath`、`backupDir`、`manifestFile` 覆盖。
@@ -49,16 +50,18 @@
 ## 测试
 
 ```powershell
-npm test   # node --test test/core.test.mjs test/daily.test.mjs test/official.test.mjs test/daily-runreal.test.mjs
+npm test   # node --test test/core.test.mjs test/daily.test.mjs test/official.test.mjs test/daily-runreal.test.mjs test/settings.test.mjs
 ```
 
 - `core.test.mjs`：调度/补跑/回退、四步解析、快照体检、提示词、回执、v1 状态兼容。
 - `daily.test.mjs`：自有库只追加、编号/指纹/账本、旧格式导入、注入截断、确认门控、归档校验、边界。
 - `official.test.mjs`：官方插件发现、版本/路径校验、停手原因。
 - `daily-runreal.test.mjs`：隔离沙箱端到端；假官方包 + 假会话控制器走真实 `runReal`/`confirmCuration`/`finalizePendingReceipt`/`apply`，验证投递带批次号、未确认不归档、他人不能确认、原文字节不变、归档与回执、幂等、注入动态读、零材料不唤醒、联动失败零副作用。
+- `settings.test.mjs`：设置页参数校验（时区/范围/白名单）、状态接口 token 校验、只读状态输出不含其他配置字段，以及用 mock `configEditor` 验证保存只合并白名单字段、无改动不写入。
 
 ## 版本说明
 
+- **2.1.0**：插件详情页新增状态、环境自检与 5 项常用设置面板（`client.js` + `settings.js`，`plugins.bundle.config` 插槽）；保存走 `configEditor` 且白名单校验；新增 `settings.test.mjs`。
 - **2.0.5**：备份后校验 `MANIFEST.json` 存在、非空、可解析且为本次刷新，识别脚本吞错/旧清单残留；README 补充工作区迁移与 Windows PowerShell 5.1 编码/JSON 提示。
 - **2.0.4**：手动整理 `run` 支持可选 `slot`，可把当天未归档热稿纳入本批，手动失败后的自动重试沿用同一范围；专用会话忙判定只以真实运行状态为准，不再被收件箱里的策略变更通知误伤；重试记录保留 `trigger`；README 补齐版本、兼容引擎与工作区脚本依赖。
 - **2.0.0**：并入 `dsh-soul-md-staging` 的白天暂存能力为 keeper 自有库；官方 `dsh-soul-md` 可保持原样；新增注入、显式确认门控、自有 archive/ledger；删除旧 `daily-staging.js`。旧的 1.1.0-daily.1 原型依赖改过的 `dsh-soul-md` 分支，已退役。

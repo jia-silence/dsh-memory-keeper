@@ -1,20 +1,23 @@
 {
   "name": "dsh-memory-keeper",
-  "version": "2.0.5",
-  "description": "小鲸的记忆暂存库与每日整理联动插件：白天用 memory_daily_append 只追加进自有暂存库并注入当日上下文，读取用 memory_daily_read；官方 dsh-soul-md（0.18.x）保持原样。按配置定时备份、重建索引、每日自检、扫描近 24 小时会话，只有扫到新文本或自有库有待整理暂存时唤醒专用会话；发起会话显式 confirm-curation 后才归档原文并写完成回执。",
+  "version": "2.1.0",
+  "description": "小鲸的记忆暂存库与每日整理联动插件（v2.1）：白天用 memory_daily_append 只追加进自有暂存库并注入当日上下文，读取用 memory_daily_read；官方 dsh-soul-md（0.18.x）保持原样。按配置定时备份、重建索引、每日自检、扫描近 24 小时会话，只有扫到新文本或自有库有待整理暂存时唤醒专用会话；发起会话显式 confirm-curation 后才归档原文并写完成回执。插件详情页提供运行状态、环境自检和常用设置面板。",
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "test": "node --test test/core.test.mjs test/daily.test.mjs test/official.test.mjs test/daily-runreal.test.mjs"
+    "test": "node --test test/core.test.mjs test/daily.test.mjs test/official.test.mjs test/daily-runreal.test.mjs test/settings.test.mjs"
   },
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
+    "client.js",
+    "settings.js",
     "core.js",
     "daily-store.js",
     "official.js",

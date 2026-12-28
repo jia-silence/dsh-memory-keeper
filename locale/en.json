@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Memory Keeper",
-    "description": "Memory staging store and daily curation companion for Xiaojing (v2.0): daytime notes are appended via memory_daily_append to keeper's own store and injected as live context; memory_daily_read reads them by date. Official dsh-soul-md 0.18.x stays unmodified. Runs backup, index rebuild, daily self-check, and a 24h scan at the configured time; wakes the dedicated session only for new scanned text or pending staged notes. Raw files are archived and a completed receipt is written only after the originating session explicitly confirms via confirm-curation and becomes idle."
+    "description": "Memory staging store and daily curation companion for Xiaojing (v2.1): daytime notes are appended via memory_daily_append to keeper's own store and injected as live context; memory_daily_read reads them by date. Official dsh-soul-md 0.18.x stays unmodified. Runs backup, index rebuild, daily self-check, and a 24h scan at the configured time; wakes the dedicated session only for new scanned text or pending staged notes. Raw files are archived and a completed receipt is written only after the originating session explicitly confirms via confirm-curation and becomes idle. The plugin detail page shows status, environment checks, and a small settings panel."
   }
 }

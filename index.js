@@ -19,6 +19,7 @@ import {
   renderDailyStaging, dailyPendingSummary,
 } from './daily-store.js';
 import { inspectOfficial, OFFICIAL_PLUGIN_NAME, SUPPORTED_OFFICIAL_RANGE } from './official.js';
+import { createSettingsServer, publicConfig } from './settings.js';
 
 export const name = 'memory-keeper';
 export const inject = ['tools', 'systemPrompt'];
@@ -606,6 +607,162 @@ function statusSummary(ctx, cfg, runtime) {
   return { text: lines.join('\n'), sessionId: state.sessionId || '' };
 }
 
+function guiSteps(steps) {
+  if (!Array.isArray(steps)) return [];
+  return steps.map((s) => ({
+    name: String(s?.name ?? ''),
+    ok: Boolean(s?.ok),
+    code: s?.code ?? null,
+    ms: Number(s?.ms) || 0,
+    summary: tail(s?.summary ?? '', 240),
+    error: s?.error ? tail(s.error, 400) : '',
+  }));
+}
+
+function isoOrText(value) {
+  if (value === null || value === undefined || value === '') return '';
+  const n = typeof value === 'number' ? value : Date.parse(value);
+  if (Number.isFinite(n)) return new Date(n).toISOString();
+  return String(value);
+}
+
+function guiChecks(cfg, runtime, official, loaded) {
+  const checks = [];
+  const add = (id, label, status, detail, file = '') => checks.push({ id, label, status, detail, path: file ? String(file) : '' });
+  add('official', '官方 memory 插件联动', official.ok ? 'ok' : 'fail',
+    official.ok ? `dsh-soul-md v${official.version || '?'} 已适配，core/topics 路径一致` : (official.reason || official.code || '不可用'));
+  let workspaceOk = false;
+  try { workspaceOk = fs.statSync(cfg.workspace).isDirectory(); } catch { /* ignore */ }
+  add('workspace', '工作区目录', workspaceOk ? 'ok' : 'fail', workspaceOk ? '已找到' : '找不到工作区目录，先确认工作区路径或配置里的 workspace。', cfg.workspace);
+  const scripts = [
+    ['backup', '备份脚本', cfg.backupScript],
+    ['index', '索引脚本', cfg.indexScript],
+    ['dailyCheck', '每日自检脚本', cfg.dailyCheckScript],
+    ['scan', '扫描脚本', cfg.scanScript],
+  ];
+  for (const [id, label, file] of scripts) {
+    let ok = false;
+    try { ok = fs.statSync(file).isFile(); } catch { /* ignore */ }
+    add(`script-${id}`, label, ok ? 'ok' : 'fail',
+      ok ? '已找到' : `文件不存在——需要在 profile 配置里把 scripts.${id} 指向工作区里的这支脚本`, file);
+  }
+  let manifest = null;
+  try { manifest = readManifest(cfg.manifestFile); } catch { manifest = null; }
+  if (!manifest) {
+    add('manifest', '备份清单 MANIFEST.json', 'warn', '还没读到（第一次成功备份后才会生成）；不影响查看状态和改设置。', cfg.manifestFile);
+  } else if (Array.isArray(manifest.failedItems) ? manifest.failedItems.length : manifest.failedItems) {
+    const failed = Array.isArray(manifest.failedItems) ? manifest.failedItems : [manifest.failedItems];
+    add('manifest', '备份清单 MANIFEST.json', 'fail', `有 ${failed.length} 个失败项：${tail(JSON.stringify(failed), 200)}`, cfg.manifestFile);
+  } else {
+    add('manifest', '备份清单 MANIFEST.json', 'ok', `${manifest.files ?? '?'} 个文件 / ${fmtBytes(Number(manifest.bytes) || 0)} / syncedAt ${manifest.syncedAt || '?'}`, cfg.manifestFile);
+  }
+  if (loaded?.error) add('state', '插件状态文件', 'warn', `读取异常：${tail(loaded.error, 200)}；插件会尝试按默认状态重建。`, cfg.stateFile);
+  else add('state', '插件状态文件', 'ok', loaded?.missing ? '尚未创建（插件第一次心跳后会生成）' : '可读取', cfg.stateFile);
+  let coreOk = false;
+  try { coreOk = fs.statSync(cfg.corePath).isFile(); } catch { /* ignore */ }
+  add('core', '长期记忆 core.md', coreOk ? 'ok' : 'warn', coreOk ? '已找到' : '还没找到（新 profile 等官方 memory 插件创建后再看）', cfg.corePath);
+  if (runtime?.lastError) add('runtime', '插件最近错误', 'warn', tail(runtime.lastError, 300));
+  return checks;
+}
+
+/** 给插件详情页 GUI 的只读状态快照：不含密钥，不调用模型、不改文件。 */
+function guiStatus(ctx, cfg, runtime) {
+  const now = Date.now();
+  const loaded = loadStateFile(cfg.stateFile);
+  const state = loaded.state || {};
+  const due = computeDue(state, now, cfg);
+  const next = nextDueAt(now, cfg.timezone, cfg.hour, cfg.minute);
+  const rawOfficial = (() => {
+    try { return inspectOfficial(ctx, cfg); }
+    catch (err) { return { ok: false, code: 'ERR', reason: String(err?.message ?? err).slice(0, 300), version: '' }; }
+  })();
+  const official = { ok: Boolean(rawOfficial.ok), code: rawOfficial.code || '', reason: rawOfficial.reason || '', version: rawOfficial.version || '' };
+  const liveSnap = collectMemorySnapshot(cfg);
+  const daily = readPendingDaily(cfg);
+  const dueText = ({
+    'not-due': '还没到下一拍',
+    'due': `到点/补跑待执行：${due.slot}（第 ${due.attempt} 次）`,
+    'retry': `重试到点：${due.slot}（第 ${due.attempt}/${cfg.maxAttempts} 次）`,
+    'waiting-retry': `等重试：${isoOrText(due.nextAt)}（下一轮第 ${due.attempt}/${cfg.maxAttempts} 次）`,
+    'retry-exhausted': `这一拍重试已用尽（${due.attempts}/${cfg.maxAttempts}）`,
+    'uninitialized': '状态未初始化（插件心跳会补）',
+  })[due.reason] || String(due.reason || '');
+
+  let lastReceipt = null;
+  if (state.lastReceipt) {
+    const r = state.lastReceipt;
+    let diffText = '';
+    try { diffText = describeDiff(r.diff); } catch { diffText = ''; }
+    lastReceipt = {
+      at: r.at || '', slot: r.slot || '', summary: diffText,
+      warnings: Array.isArray(r.warnings) ? r.warnings.map((w) => String(w).slice(0, 300)) : [],
+      report: r.report?.md || '',
+      curation: r.curation?.batchId ? { batchId: r.curation.batchId, confirmedAt: r.curation.confirmedAt || '', summary: String(r.curation.summary || '').slice(0, 500) } : null,
+      dailyArchived: Array.isArray(r.dailyArchived) ? r.dailyArchived.map((f) => ({ name: String(f?.name ?? ''), bytes: Number(f?.bytes) || 0, action: String(f?.action ?? '') })) : [],
+    };
+  }
+
+  let pendingReceipt = null;
+  if (state.pendingReceipt?.before) {
+    const p = state.pendingReceipt;
+    let liveDiff = '';
+    try { liveDiff = describeDiff(diffSnapshots(p.before, liveSnap)); } catch { liveDiff = ''; }
+    pendingReceipt = {
+      batchId: p.batchId || '', slot: p.slot || '', sessionId: p.sessionId || '', at: p.at || '', confirmedAt: p.confirmedAt || '',
+      liveDiff, dailyFiles: (p.dailyFiles || []).map((f) => String(f?.name ?? f)).slice(0, 20),
+    };
+  }
+
+  return {
+    version: VERSION,
+    now: new Date(now).toISOString(),
+    nowLocal: localStamp(now, cfg.timezone),
+    timezone: cfg.timezone,
+    busy: Boolean(runtime?.busy),
+    lastError: runtime?.lastError ? tail(runtime.lastError, 400) : '',
+    schedule: {
+      timezone: cfg.timezone, hour: cfg.hour, minute: cfg.minute,
+      nextAt: next ? new Date(next).toISOString() : '',
+      nextLocal: next ? localStamp(next, cfg.timezone) : '',
+      lastHandledSlot: state.lastHandledSlot || '',
+      due: { due: Boolean(due.due), reason: due.reason || '', text: dueText, slot: due.slot || '', attempt: Number(due.attempt) || 0, nextAt: isoOrText(due.nextAt) },
+      retry: state.retry ? { slot: state.retry.slot || '', attempts: Number(state.retry.attempts) || 0, maxAttempts: cfg.maxAttempts, nextAt: isoOrText(state.retry.nextAt), lastError: tail(state.retry.lastError || '', 240) } : null,
+      maxAttempts: cfg.maxAttempts,
+      retryDelayMinutes: cfg.retryDelayMinutes,
+    },
+    official,
+    session: { id: state.sessionId || '', title: cfg.sessionTitle },
+    lastRun: state.lastRun ? {
+      at: state.lastRun.at || '', trigger: state.lastRun.trigger || '', slot: state.lastRun.slot || '',
+      attempt: Number(state.lastRun.attempt) || 0, status: state.lastRun.status || '',
+      error: state.lastRun.error ? tail(state.lastRun.error, 400) : '',
+      steps: guiSteps(state.lastRun.steps), report: state.lastRun.report?.md || '',
+    } : null,
+    lastTest: state.lastTest ? {
+      at: state.lastTest.at || '', ok: Boolean(state.lastTest.ok),
+      error: state.lastTest.error ? tail(state.lastTest.error, 400) : '',
+      steps: guiSteps(state.lastTest.steps), report: state.lastTest.report?.md || '',
+    } : null,
+    lastDeliveryTest: state.lastDeliveryTest ? {
+      at: state.lastDeliveryTest.at || '', ok: Boolean(state.lastDeliveryTest.ok),
+      sessionId: state.lastDeliveryTest.sessionId || '', error: state.lastDeliveryTest.error ? tail(state.lastDeliveryTest.error, 240) : '',
+    } : null,
+    pendingReceipt,
+    lastReceipt,
+    memory: { summary: snapshotSummary(liveSnap, cfg) },
+    daily: {
+      summary: dailyPendingSummary(daily), activeDate: daily.active?.date || '', activePending: Number(daily.active?.pendingCount) || 0,
+      closed: (daily.files || []).map((f) => ({ name: String(f.name || ''), date: String(f.date || ''), pendingCount: Number(f.pendingCount) || 0 })).slice(0, 30),
+    },
+    injection: { enabled: cfg.dailyInjectMaxChars > 0, maxChars: cfg.dailyInjectMaxChars, order: cfg.dailyInjectOrder },
+    checks: guiChecks(cfg, runtime, official, loaded),
+    paths: {
+      workspace: cfg.workspace, stateDir: cfg.stateDir, stateFile: cfg.stateFile, dailyDir: cfg.dailyDir,
+      reportsDir: cfg.reportsDir, runsLog: cfg.runsLog, manifestFile: cfg.manifestFile, scanOut: cfg.scanOut,
+    },
+  };
+}
+
 function startLoop(ctx, cfg, runtime) {
   let disposed = false;
   const life = new AbortController();
@@ -829,6 +986,23 @@ export function apply(ctx, config) {
   }
 
   registerTools(ctx, cfg, runtime);
+
+  try {
+    ctx.inject(['webServer'], (sub) => {
+      sub.effect(() => {
+        const server = createSettingsServer({
+          ctx: sub,
+          pluginCtx: ctx,
+          getConfig: () => publicConfig(cfg),
+          getStatus: () => guiStatus(ctx, cfg, runtime),
+          log: (message) => { try { console.warn(message); } catch { /* ignore */ } },
+        });
+        return () => { try { server?.dispose(); } catch { /* ignore */ } };
+      });
+    });
+  } catch (err) {
+    runtime.lastError = `settings ui: ${String(err?.message ?? err).slice(0, 240)}`;
+  }
 }
 
 // 便于本地单元测试直接 import：不依赖 DSH 宿主。
@@ -836,4 +1010,5 @@ export const _internals = {
   computeDue, latestDueSlot, nextDueAt, resolveConfig, buildCurationPrompt, runPipeline, runChild, resolveNode,
   collectMemorySnapshot, auditSnapshot, diffSnapshots, describeDiff, snapshotSummary, writeReport, finalizePendingReceipt,
   readPendingDaily, runReal, confirmCuration, statusSummary, registerTools, callingSessionId,
+  guiStatus, guiChecks,
 };

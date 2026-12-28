@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "记忆整理",
-    "description": "小鲸的记忆暂存库与每日整理联动（v2.0）：白天用 memory_daily_append 把粗稿只追加进 keeper 自有库并注入当日上下文，用 memory_daily_read 读取；官方 dsh-soul-md 0.18.x 保持原样。按配置定时备份、重建索引、每日自检、扫描近 24 小时会话，扫到新文本或自有库有待整理暂存才唤醒专用会话；只有发起会话显式 confirm-curation 且空闲后才归档原文并写完成回执。"
+    "description": "小鲸的记忆暂存库与每日整理联动（v2.1）：白天用 memory_daily_append 把粗稿只追加进 keeper 自有库并注入当日上下文，用 memory_daily_read 读取；官方 dsh-soul-md 0.18.x 保持原样。按配置定时备份、重建索引、每日自检、扫描近 24 小时会话，扫到新文本或自有库有待整理暂存才唤醒专用会话；只有发起会话显式 confirm-curation 且空闲后才归档原文并写完成回执。详情页提供运行状态、环境自检和常用设置面板。"
   }
 }

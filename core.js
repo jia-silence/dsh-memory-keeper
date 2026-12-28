@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const VERSION = '2.0.5';
+export const VERSION = '2.1.0';
 export const DEFAULT_TZ = 'America/Toronto';
 export const DEFAULT_HOUR = 3;
 export const DEFAULT_MINUTE = 0;

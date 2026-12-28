@@ -1,6 +1,6 @@
 # dsh-memory-keeper
 
-[中文](README.md) · Version 2.0.5
+[中文](README.md) · Version 2.1.0
 
 ## Features
 
@@ -14,6 +14,7 @@ An append-only daytime memory staging store and nightly curation coordinator for
 - **Wake gating and curation prompt**: wakes the dedicated curation session only when the scan finds new text, or when keeper's own store has a closed day with `pending` entries. Otherwise records `no-new-material` without calling a model. The prompt carries scan results, a memory snapshot, pending staging dates/entry ids/batch id, and instructs merging into official long-term memory via `memory_*` without duplicating scanned facts or editing staging files.
 - **Explicit confirmation gate**: delivering records `pendingReceipt` (batch id, originating session, file fingerprints). After finishing, the same session must call `memory_keeper { action: "confirm-curation", batchId, slot, summary }`. Only the originating session can confirm; another session is refused even with the right batch id. Confirmation seals the ledger entries and pending receipt, but **archival waits until that session is idle**. Then keeper verifies original bytes, moves each raw file byte-for-byte into keeper's own `daily\archive\`, snapshots memory, writes a completed receipt and clears pending. If the model stops without confirming, the raw file changed, or fingerprints mismatch, nothing is archived and no completed receipt is written; pending work retries on a later tick. Archiving is moving, not deleting; unconfirmed entries never move.
 - **Receipts and audit**: `curation-receipt` reports before/after diff, audit warnings, per-file archive source/destination/sha256, and the confirmation summary. JSON/Markdown/latest live in `reports/`, last 30 kept by default. core > 64 KB, a topic > 32 KB, or duplicate core H2 headings are warnings only. Old v1 receipts remain readable.
+- **Plugin detail page status and settings (v2.1)**: shows live status (next beat, watermark, due/retry, dedicated session, latest run with per-step results, latest self-test and delivery test, pending batch, latest receipt, memory snapshot, daytime staging and injection state), an environment checklist (official integration, workspace, four scripts, backup manifest, state file, core.md — missing items show the path and a fix hint), and lets you edit five common settings: `timezone`, `hour`/`minute`, `scanHours`, `dailyInjectMaxChars`. Saving goes through DSH `configEditor` and restarts the plugin; the page reloads. The page only reads status and edits settings: it never triggers curation, wakes a model, or returns any secret. Other advanced keys stay in the profile config.
 
 ## Tools
 
@@ -23,7 +24,7 @@ An append-only daytime memory staging store and nightly curation coordinator for
 
 ## Configuration
 
-Set under the `memory-keeper` entry in the profile's `cordis.patch.yml`. Configure `workspace`, `timezone`, `hour`, `minute`, `sessionTitle`, and related keys as needed; unset keys use their defaults.
+Set under the `memory-keeper` entry in the profile's `cordis.patch.yml`. Configure `workspace`, `timezone`, `hour`, `minute`, `sessionTitle`, and related keys as needed; unset keys use their defaults. The timezone, schedule, scan window, and injection cap can also be edited from the plugin detail page (same config, saved through `configEditor`; the plugin restarts).
 
 - General: `workspace` (configured value, then `DSH_WORKSPACE`; the author's fallback `D:\DSH_DATA` is used only if neither is set, so configure your own directory), `timezone` (`America/Toronto`), `hour`/`minute` (code defaults 03:00; set 23:30 or whatever you need), `scanHours` (24), `maxAttempts` (3), `retryDelayMinutes` (15), `sessionTitle` (`记忆整理`), `maxReports` (30), `coreWarnBytes`, `topicWarnBytes`, `nodePath`, `powershellPath`.
 - Path defaults: `stateDir=<workspace>\03-工具\记忆维护`; `dailyDir=<stateDir>\daily`; `dailyArchiveDir=<dailyDir>\archive`; `dailyLedgerDir=<stateDir>\daily-ledger`; `reportsDir=<stateDir>\reports`; `corePath=%USERPROFILE%\.dsh\soul-md\memory\global\core.md`; `topicsDir` is `topics` beside core. Overridable with `dailyDir`, `dailyArchiveDir`, `dailyLedgerDir`, `dailyMaxBytes` (1048576), `dailyInjectMaxChars` (3200; 0 off), `dailyInjectOrder` (0.51), `corePath`, `topicsDir`, `reportsDir`, `scripts.backup/index/dailyCheck/scan`, `scanOut`, `indexOut`, `selectedPath`, `backupDir`, `manifestFile`.
@@ -42,13 +43,14 @@ Set under the `memory-keeper` entry in the profile's `cordis.patch.yml`. Configu
 ## Tests
 
 ```powershell
-npm test   # node --test test/core.test.mjs test/daily.test.mjs test/official.test.mjs test/daily-runreal.test.mjs
+npm test   # node --test test/core.test.mjs test/daily.test.mjs test/official.test.mjs test/daily-runreal.test.mjs test/settings.test.mjs
 ```
 
-`core.test.mjs` covers scheduling, fallback, parsing, snapshots/audit, prompts and receipts. `daily.test.mjs` covers append-only storage, ids/fingerprints/ledger, legacy import, injection truncation, confirmation gate, archive verification and boundaries. `official.test.mjs` covers discovery/version/path validation. `daily-runreal.test.mjs` is an isolated end-to-end harness using a fake official package and fake session controller through real `runReal`/`confirmCuration`/`finalizePendingReceipt`/`apply`: prompt carries batch id, no confirmation means no archive, cross-session confirmation refused, original bytes preserved, archive + receipt, idempotency, dynamic injection, no-material silence, and zero side effects when integration preflight fails.
+`core.test.mjs` covers scheduling, fallback, parsing, snapshots/audit, prompts and receipts. `daily.test.mjs` covers append-only storage, ids/fingerprints/ledger, legacy import, injection truncation, confirmation gate, archive verification and boundaries. `official.test.mjs` covers discovery/version/path validation. `daily-runreal.test.mjs` is an isolated end-to-end harness using a fake official package and fake session controller through real `runReal`/`confirmCuration`/`finalizePendingReceipt`/`apply`: prompt carries batch id, no confirmation means no archive, cross-session confirmation refused, original bytes preserved, archive + receipt, idempotency, dynamic injection, no-material silence, and zero side effects when integration preflight fails. `settings.test.mjs` covers settings validation (timezone/range/allow-list), token checks on the state API, read-only status without unrelated config fields, and saving through a mock `configEditor` (allow-listed merge only, no write when unchanged).
 
 ## Version notes
 
+- **2.1.0**: plugin detail page adds status, environment checklist, and a five-setting panel (`client.js` + `settings.js`, `plugins.bundle.config` slot); saving goes through `configEditor` with allow-list validation; adds `settings.test.mjs`.
 - **2.0.5**: validates after backup that `MANIFEST.json` exists, is non-empty, parses, and was refreshed by this run, catching swallowed script errors and stale manifests; README adds workspace relocation and Windows PowerShell 5.1 encoding/JSON notes.
 - **2.0.4**: manual `run` accepts an optional `slot` and includes today's unarchived draft; an automatic retry after a failed manual run keeps the same scope. Busy detection now trusts the actual running state instead of a queued policy-change notice. Retry records include `trigger`. README, compatibility declaration, workspace-script requirements, and npm metadata updated.
 - **2.0.0**: merges `dsh-soul-md-staging`'s daytime staging into keeper's own store; official `dsh-soul-md` stays unmodified; adds injection, explicit confirmation gate, own archive/ledger; removes obsolete `daily-staging.js`. The previous 1.1.0-daily.1 prototype depended on a modified `dsh-soul-md` branch and is retired.
