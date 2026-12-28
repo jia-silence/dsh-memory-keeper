@@ -40,8 +40,11 @@ function makeWorld(label, { entries, officialBroken = null } = {}) {
   if (officialBroken === 'disabled') officialEntry.options.disabled = true;
 
   const manifestFile = path.join(root, 'MANIFEST.json');
-  const manifest = JSON.stringify({ files: 1, bytes: 10, failedItems: [], syncedAt: 'stub' });
-  const backupScript = writeStub(`${label}-backup.ps1`, `Set-Content -LiteralPath '${manifestFile.replace(/'/g, "''")}' -Value '${manifest.replace(/'/g, "''")}' -Encoding UTF8\n`);
+  const manifestTemplate = JSON.stringify({ files: 1, bytes: 10, failedItems: [], syncedAt: '__SYNCED_AT__' });
+  // 假备份也必须像真备份一样在“运行时”刷新 syncedAt，否则验证新鲜度的逻辑会把它判成旧清单。
+  const backupScript = writeStub(`${label}-backup.ps1`,
+    `$m = '${manifestTemplate.replace(/'/g, "''")}'.Replace('__SYNCED_AT__', (Get-Date).ToUniversalTime().ToString('o'))\n` +
+    `Set-Content -LiteralPath '${manifestFile.replace(/'/g, "''")}' -Value $m -Encoding UTF8\n`);
   const indexScript = writeStub(`${label}-index.mjs`, "console.log('index rebuilt: 3 sections');\n");
   const dailyCheckScript = writeStub(`${label}-daily-check.mjs`, "console.log('[stub] 每日自检 OK');\n");
   const scanScript = writeStub(`${label}-scan.mjs`, [

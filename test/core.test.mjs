@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { latestDueSlot, localStamp, computeDue, nextDueAt, resolveConfig, loadStateFile, saveStateFile, parseIndexOutput, parseScanOutput, buildCurationPrompt, collectMemorySnapshot, auditSnapshot, diffSnapshots, describeDiff, snapshotSummary, writeReport } from '../core.js';
+import { latestDueSlot, localStamp, computeDue, nextDueAt, resolveConfig, loadStateFile, saveStateFile, parseIndexOutput, parseScanOutput, validateBackupManifest, buildCurationPrompt, collectMemorySnapshot, auditSnapshot, diffSnapshots, describeDiff, snapshotSummary, writeReport } from '../core.js';
 import { _internals } from '../index.js';
 
 const TZ = 'America/Toronto';
@@ -25,6 +25,16 @@ check('重试用尽不再跑', () => { const st = { lastHandledSlot: '2026-12-21
 check('空水位线=未初始化', () => assert.equal(computeDue({}, at('2026-12-22T08:00:30Z'), { timezone: TZ }).reason, 'uninitialized'));
 check('解析索引输出', () => assert.equal(parseIndexOutput('index rebuilt: 31 sections -> D:\\DSH_DATA\\文档\\记忆索引.md').sections, 31));
 check('解析扫描输出', () => { const s = parseScanOutput('noise\nscanned sessions=6 textEvents=51 lines=80 -> D:\\DSH_DATA\\tmp\\scan24h-out.txt'); assert.equal(s.sessions, 6); assert.equal(s.textEvents, 51); assert.equal(s.lines, 80); });
+check('备份清单：只接受本次刷新且非空的清单', () => {
+  const started = at('2026-12-28T19:03:00Z');
+  const good = { files: 4158, bytes: 1, failedItems: [], syncedAt: '2026-12-28T19:03:02Z' };
+  assert.equal(validateBackupManifest(good, started), '');
+  assert.match(validateBackupManifest(null, started), /缺失|无法解析/);
+  assert.match(validateBackupManifest({ ...good, files: 0 }, started), /files 无效/);
+  assert.match(validateBackupManifest({ ...good, syncedAt: '2026-12-28T19:02:50Z' }, started), /旧清单/);
+  assert.match(validateBackupManifest({ ...good, syncedAt: 'not-a-date' }, started), /syncedAt 无效/);
+  assert.equal(validateBackupManifest({ ...good, syncedAt: '2026-12-28T19:02:56Z' }, started), '');
+});
 check('默认配置路径', () => { const c = resolveConfig({}, { USERPROFILE: 'C:\\Users\\jiaba', DSH_WORKSPACE: 'D:\\DSH_DATA' }); assert.equal(c.hour, 3); assert.equal(c.timezone, 'America/Toronto'); assert.equal(c.backupScript, 'D:\\DSH_DATA\\迁移\\sync-core.ps1'); assert.equal(c.corePath, 'C:\\Users\\jiaba\\.dsh\\soul-md\\memory\\global\\core.md'); });
 check('整理提示包含扫描与备份路径', () => { const c = resolveConfig({}, { USERPROFILE: 'C:\\Users\\jiaba', DSH_WORKSPACE: 'D:\\DSH_DATA' }); const p = buildCurationPrompt(c, '2026-12-22 03:00', { sessions: 2, textEvents: 7, lines: 9 }); assert.ok(p.includes('textEvents=7')); assert.ok(p.includes('core.backup-2026-12-22-0300.md')); assert.ok(p.includes('memory_rewrite')); });
 check('配置接受字符串钟点、派生 topics/reports 目录', () => { const c = resolveConfig({ hour: '23', minute: '30', workspace: 'D:\\W', stateDir: 'state' }, { USERPROFILE: 'C:\\Users\\u' }); assert.equal(c.hour, 23); assert.equal(c.minute, 30); assert.equal(c.topicsDir, 'C:\\Users\\u\\.dsh\\soul-md\\memory\\global\\topics'); assert.equal(c.reportsDir, 'D:\\W\\state\\reports'); assert.equal(c.maxReports, 30); const bad = resolveConfig({ hour: '99', minute: -1 }, { USERPROFILE: 'C:\\Users\\u', DSH_WORKSPACE: 'D:\\W' }); assert.equal(bad.hour, 3); assert.equal(bad.minute, 0); });

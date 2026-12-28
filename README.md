@@ -1,6 +1,6 @@
 # dsh-memory-keeper
 
-[English](README.en.md) · 当前版本 2.0.4
+[English](README.en.md) · 当前版本 2.0.5
 
 ## 功能简介
 
@@ -28,7 +28,8 @@
 - 通用：`workspace`（取配置值，其次环境变量 `DSH_WORKSPACE`，都没有时退回作者的 `D:\DSH_DATA`，其他目录请显式配置）、`timezone`（默认 `America/Toronto`）、`hour`/`minute`（代码缺省 03:00，可按需设 23:30 等）、`scanHours`（24）、`maxAttempts`（3）、`retryDelayMinutes`（15）、`sessionTitle`（记忆整理）、`maxReports`（30）、`coreWarnBytes`、`topicWarnBytes`、`nodePath`、`powershellPath`。
 - 路径默认：`stateDir=<workspace>\03-工具\记忆维护`；`dailyDir=<stateDir>\daily`；`dailyArchiveDir=<dailyDir>\archive`；`dailyLedgerDir=<stateDir>\daily-ledger`；`reportsDir=<stateDir>\reports`；`corePath=%USERPROFILE%\.dsh\soul-md\memory\global\core.md`，`topicsDir` 是 core 同级的 `topics`。可用 `dailyDir`、`dailyArchiveDir`、`dailyLedgerDir`、`dailyMaxBytes`（1048576）、`dailyInjectMaxChars`（3200，0 关闭）、`dailyInjectOrder`（0.51）、`corePath`、`topicsDir`、`reportsDir`、`scripts.backup/index/dailyCheck/scan`、`scanOut`、`indexOut`、`selectedPath`、`backupDir`、`manifestFile` 覆盖。
 - **官方插件要求**：profile 里启用 `dsh-soul-md` `0.18.x`，且 `configEditor` 能读到包信息与 `memory.dir`（或可从 `DSH_HOME` 推导）。不满足时 `status` 会报 `官方联动：…` 的原因。
-- **工作区脚本要求（重要）**：确定性的四步由使用方工作区已有的脚本完成，**不随本仓库分发**。默认路径是 `迁移\sync-core.ps1`、`03-工具\工具输出\rebuild_index.js`、`03-工具\工具输出\daily-check.js`、`03-工具\工具输出\scan24h.js`，分别可用 `scripts.backup`、`scripts.index`、`scripts.dailyCheck`、`scripts.scan` 改成自己的脚本路径（相对 `workspace` 或绝对路径）。这些脚本需符合本 README 与源码里的输出约定；文件缺失或格式不符时运行会报错并保留水位线，不会偷偷当作成功。它面向已经在 DSH 工作区里准备好记忆维护脚本的用户，不是安装即用的通用记忆模块。
+- **工作区脚本要求（重要）**：确定性的四步由使用方工作区已有的脚本完成，**不随本仓库分发**。默认路径是 `迁移\sync-core.ps1`、`03-工具\工具输出\rebuild_index.js`、`03-工具\工具输出\daily-check.js`、`03-工具\工具输出\scan24h.js`，分别可用 `scripts.backup`、`scripts.index`、`scripts.dailyCheck`、`scripts.scan` 改成自己的脚本路径（相对 `workspace` 或绝对路径）。这些脚本需符合本 README 与源码里的输出约定；文件缺失或格式不符时运行会报错并保留水位线，不会偷偷当作成功。备份步骤还会核对 `manifestFile`：`MANIFEST.json` 必须存在且可解析、`files > 0`、`syncedAt` 不早于本次启动（允许 5 秒误差）且 `failedItems` 为空，否则即使脚本退出码为 0 也判备份失败。它面向已经在 DSH 工作区里准备好记忆维护脚本的用户，不是安装即用的通用记忆模块。
+- **迁移与 Windows 兼容提示**：归档或移动工作区后，记得同步更新 `scripts.*` 和 `manifestFile`；自检里的 `daily-check.js` 也应读同一个备份目录。若用 Windows PowerShell 5.1 跑 `.ps1`，含中文的脚本要保存为 **UTF-8 with BOM**；写入 JSON 的字符串先显式转 `[string]`（如 `dshAppVersion`），否则 PowerShell 的扩展属性会被一起序列化，清单会异常膨胀。
 
 ## 安装与卸载
 
@@ -58,6 +59,7 @@ npm test   # node --test test/core.test.mjs test/daily.test.mjs test/official.te
 
 ## 版本说明
 
+- **2.0.5**：备份后校验 `MANIFEST.json` 存在、非空、可解析且为本次刷新，识别脚本吞错/旧清单残留；README 补充工作区迁移与 Windows PowerShell 5.1 编码/JSON 提示。
 - **2.0.4**：手动整理 `run` 支持可选 `slot`，可把当天未归档热稿纳入本批，手动失败后的自动重试沿用同一范围；专用会话忙判定只以真实运行状态为准，不再被收件箱里的策略变更通知误伤；重试记录保留 `trigger`；README 补齐版本、兼容引擎与工作区脚本依赖。
 - **2.0.0**：并入 `dsh-soul-md-staging` 的白天暂存能力为 keeper 自有库；官方 `dsh-soul-md` 可保持原样；新增注入、显式确认门控、自有 archive/ledger；删除旧 `daily-staging.js`。旧的 1.1.0-daily.1 原型依赖改过的 `dsh-soul-md` 分支，已退役。
 

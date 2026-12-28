@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.5 — 2026-12-28
+
+- 备份步骤不再只看脚本退出码：现在会校验 `MANIFEST.json` 可解析、`files > 0`、`syncedAt` 有效且是本次启动后刷新的（允许 5 秒时钟误差），并继续拒绝非空 `failedItems`。脚本吞错退出、清单写错位置或残留旧清单都会明确报 `backup 产物校验失败`，不推进水位线。
+- README 补充工作区迁移与 Windows PowerShell 5.1 兼容提示：归档工作区脚本后要同步改 `scripts.*` 与 `manifestFile`；含中文的 `.ps1` 需 UTF-8 BOM；写入 JSON 的字符串显式转 `[string]`，避免 PowerShell 扩展属性被序列化。
+- 单测新增备份清单有效性/新鲜度覆盖。
+
 ## 2.0.4 — 2026-12-28
 
 - `memory_keeper run` 接受可选 `slot`（`YYYY-MM-DD HH:mm`）：手动整理可把当天尚未归档的热稿纳入本批；手动失败后的自动重试沿用同一范围，常规自动拍仍只取已收口日期。

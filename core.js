@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const VERSION = '2.0.4';
+export const VERSION = '2.0.5';
 export const DEFAULT_TZ = 'America/Toronto';
 export const DEFAULT_HOUR = 3;
 export const DEFAULT_MINUTE = 0;
@@ -182,6 +182,17 @@ export function readManifest(file) {
     const m = JSON.parse(raw);
     return { files: Number(m.files) || 0, bytes: Number(m.bytes) || 0, failedItems: Array.isArray(m.failedItems) ? m.failedItems : [], syncedAt: String(m.syncedAt || '') };
   } catch { return null; }
+}
+
+// 备份脚本 exit 0 不等于备份成功：清单必须可解析、非空且是本次刷新的。
+// 典型假成功：脚本中途报错但退出码被吞、旧清单残留、脚本写到别处。
+export function validateBackupManifest(manifest, startedAt, { clockSkewMs = 5000 } = {}) {
+  if (!manifest) return 'MANIFEST.json 缺失或无法解析';
+  if (!(Number.isFinite(manifest.files) && manifest.files > 0)) return `MANIFEST.json 的 files 无效：${manifest.files}`;
+  const syncedAt = Date.parse(manifest.syncedAt);
+  if (!Number.isFinite(syncedAt)) return `MANIFEST.json 的 syncedAt 无效：${manifest.syncedAt || '空'}`;
+  if (Number.isFinite(startedAt) && syncedAt < startedAt - clockSkewMs) return `MANIFEST.json 是旧清单（syncedAt=${manifest.syncedAt}），本次备份没有刷新它`;
+  return '';
 }
 
 export function fmtBytes(n) {

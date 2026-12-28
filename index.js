@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   VERSION, resolveConfig, loadStateFile, saveStateFile, latestDueSlot, localStamp, computeDue, nextDueAt,
-  parseIndexOutput, parseScanOutput, readManifest, fmtBytes, buildCurationPrompt, buildDeliveryTestPrompt,
+  parseIndexOutput, parseScanOutput, readManifest, validateBackupManifest, fmtBytes, buildCurationPrompt, buildDeliveryTestPrompt,
   collectMemorySnapshot, auditSnapshot, diffSnapshots, describeDiff, snapshotSummary, writeReport,
 } from './core.js';
 import {
@@ -175,9 +175,16 @@ async function runPipeline(ctx, cfg, runtime, lifeSignal) {
   };
 
   // 1) 备份：沿用 sync-core.ps1，数字从 MANIFEST.json 读（不依赖控制台编码）
+  const backupStartedAt = Date.now();
   const b = await runStep('backup', cfg.powershellPath, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', cfg.backupScript], cfg.stepTimeoutMs.backup);
   if (!b.ok) return fail(b, b.timedOut ? '备份超时' : '备份脚本返回非零');
   const manifest = readManifest(cfg.manifestFile);
+  const manifestIssue = validateBackupManifest(manifest, backupStartedAt);
+  if (manifestIssue) {
+    const step = { name: 'backup', ok: false, code: b.code, ms: b.ms, summary: 'MANIFEST.json 校验未通过', error: manifestIssue };
+    record(step);
+    return { ok: false, steps, failedStep: 'backup', error: `backup 产物校验失败：${manifestIssue}` };
+  }
   const backupWarn = manifest && manifest.failedItems.length ? `；警告：failedItems=${JSON.stringify(manifest.failedItems).slice(0, 300)}` : '';
   const bStep = { name: 'backup', ok: !(manifest && manifest.failedItems.length), code: b.code, ms: b.ms, summary: manifest ? `${manifest.files} 文件 / ${fmtBytes(manifest.bytes)}${backupWarn}` : tail(b.stdout, 500) };
   if (manifest && manifest.failedItems.length) { bStep.error = 'sync-core 报告 failedItems'; record(bStep); return { ok: false, steps, failedStep: 'backup', error: `backup 有失败项：${JSON.stringify(manifest.failedItems).slice(0, 500)}` }; }

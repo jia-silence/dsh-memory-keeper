@@ -1,6 +1,6 @@
 # dsh-memory-keeper
 
-[中文](README.md) · Version 2.0.4
+[中文](README.md) · Version 2.0.5
 
 ## Features
 
@@ -28,7 +28,8 @@ Set under the `memory-keeper` entry in the profile's `cordis.patch.yml`. Configu
 - General: `workspace` (configured value, then `DSH_WORKSPACE`; the author's fallback `D:\DSH_DATA` is used only if neither is set, so configure your own directory), `timezone` (`America/Toronto`), `hour`/`minute` (code defaults 03:00; set 23:30 or whatever you need), `scanHours` (24), `maxAttempts` (3), `retryDelayMinutes` (15), `sessionTitle` (`记忆整理`), `maxReports` (30), `coreWarnBytes`, `topicWarnBytes`, `nodePath`, `powershellPath`.
 - Path defaults: `stateDir=<workspace>\03-工具\记忆维护`; `dailyDir=<stateDir>\daily`; `dailyArchiveDir=<dailyDir>\archive`; `dailyLedgerDir=<stateDir>\daily-ledger`; `reportsDir=<stateDir>\reports`; `corePath=%USERPROFILE%\.dsh\soul-md\memory\global\core.md`; `topicsDir` is `topics` beside core. Overridable with `dailyDir`, `dailyArchiveDir`, `dailyLedgerDir`, `dailyMaxBytes` (1048576), `dailyInjectMaxChars` (3200; 0 off), `dailyInjectOrder` (0.51), `corePath`, `topicsDir`, `reportsDir`, `scripts.backup/index/dailyCheck/scan`, `scanOut`, `indexOut`, `selectedPath`, `backupDir`, `manifestFile`.
 - **Official requirement**: enabled `dsh-soul-md` `0.18.x` visible through `configEditor`, with `memory.dir` resolvable (or derivable from `DSH_HOME`). Otherwise `memory_keeper status` reports the reason under the official link state.
-- **Workspace scripts requirement (important)**: the deterministic four steps run scripts already present in the user's workspace; they are **not shipped in this repository**. Defaults are `迁移\sync-core.ps1`, `03-工具\工具输出\rebuild_index.js`, `03-工具\工具输出\daily-check.js`, and `03-工具\工具输出\scan24h.js`. Override them with `scripts.backup`, `scripts.index`, `scripts.dailyCheck`, and `scripts.scan` (relative to `workspace` or absolute). The scripts must follow the output conventions described here and in the source; a missing file or unexpected format fails the run without advancing the watermark. This plugin targets users who already have the memory-maintenance scripts in their DSH workspace; it is not a turnkey generic memory store.
+- **Workspace scripts requirement (important)**: the deterministic four steps run scripts already present in the user's workspace; they are **not shipped in this repository**. Defaults are `迁移\sync-core.ps1`, `03-工具\工具输出\rebuild_index.js`, `03-工具\工具输出\daily-check.js`, and `03-工具\工具输出\scan24h.js`. Override them with `scripts.backup`, `scripts.index`, `scripts.dailyCheck`, `scripts.scan` (relative to `workspace` or absolute). The scripts must follow the output conventions described here and in the source; a missing file or unexpected format fails the run without advancing the watermark. The backup step also validates `manifestFile`: `MANIFEST.json` must exist, parse, report `files > 0`, have a `syncedAt` no earlier than this run's start (5 s clock tolerance), and contain no `failedItems`; otherwise even exit code 0 is a failed backup. This plugin targets users who already have the memory-maintenance scripts in their DSH workspace; it is not a turnkey generic memory store.
+- **Relocation and Windows notes**: after moving or archiving workspace scripts, update `scripts.*` and `manifestFile` together, and make sure the self-check `daily-check.js` reads the same backup directory. For Chinese-containing `.ps1` scripts run by Windows PowerShell 5.1, save as **UTF-8 with BOM**. Cast strings written to JSON explicitly to `[string]` (for example `dshAppVersion`), otherwise PowerShell's extended properties are serialized too and the manifest balloons.
 
 ## Install and uninstall
 
@@ -48,6 +49,7 @@ npm test   # node --test test/core.test.mjs test/daily.test.mjs test/official.te
 
 ## Version notes
 
+- **2.0.5**: validates after backup that `MANIFEST.json` exists, is non-empty, parses, and was refreshed by this run, catching swallowed script errors and stale manifests; README adds workspace relocation and Windows PowerShell 5.1 encoding/JSON notes.
 - **2.0.4**: manual `run` accepts an optional `slot` and includes today's unarchived draft; an automatic retry after a failed manual run keeps the same scope. Busy detection now trusts the actual running state instead of a queued policy-change notice. Retry records include `trigger`. README, compatibility declaration, workspace-script requirements, and npm metadata updated.
 - **2.0.0**: merges `dsh-soul-md-staging`'s daytime staging into keeper's own store; official `dsh-soul-md` stays unmodified; adds injection, explicit confirmation gate, own archive/ledger; removes obsolete `daily-staging.js`. The previous 1.1.0-daily.1 prototype depended on a modified `dsh-soul-md` branch and is retired.
 
