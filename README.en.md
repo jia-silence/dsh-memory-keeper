@@ -1,84 +1,169 @@
 # dsh-memory-keeper
 
-[中文](README.md) · Version 2.2.2
+[中文](README.md) · Version 2.2.2 · [Changelog](CHANGELOG.md)
 
-## Features
+## 1. Plugin features
 
-An append-only daytime memory staging store and nightly curation coordinator for DSH. It works alongside the unmodified official `dsh-soul-md` plugin (currently `0.18.x`), never edits that plugin's source or memory directories, and relies on the official `memory_*` tools for curated long-term memory.
+`dsh-memory-keeper` is a **daytime memory staging store plus nightly curation coordinator** for DeepSeek Harness (DSH). It leaves the official `dsh-soul-md` plugin (currently `0.18.x`) and its memory directory untouched: keeper stores raw daytime notes itself, runs deterministic maintenance at night, then lets a dedicated curation session merge what is worth keeping into official long-term memory.
 
-- **Append-only daytime store (`memory_daily_append`)**: appends raw notes to keeper's own `daily/YYYY-MM-DD.md` under `<workspace>\03-工具\记忆维护\`. Each entry gets a stable `kd-…` id and marker. A sidecar `daily-ledger\YYYY-MM-DD.json` tracks fingerprints and states `pending → confirmed → archived`. The configured timezone and schedule define the daily rollover.
-- **Read (`memory_daily_read`)**: reads raw staging text by date, optionally by entry id, with length/count caps. Bad dates are rejected without path traversal.
-- **Live context injection**: dynamically injects the current day's unfinished staging into the DSH `systemPrompt` (capped by `dailyInjectMaxChars`, default 3200; 0 disables). Only today's hot draft is injected; closed uncurated days appear only in the nightly task. If the official plugin is missing/disabled/incompatible, injection is empty and does not throw.
-- **Official integration preflight**: checks via DSH `configEditor` that `dsh-soul-md` is present, enabled, version `0.18.x`, and its memory path resolves. Any mismatch stops the run before any script or model call, leaves the watermark untouched, and records the reason.
-- **Deterministic four steps**: backup, index rebuild, daily self-check, and recent-24-hour scan at the local time configured in the profile (for example 23:30 America/Toronto), with bounded retry/backoff. Reload interruption neither counts as failure nor advances the watermark.
-- **Wake gating and curation prompt**: wakes the dedicated curation session only when the scan finds new text, or when keeper's own store has a closed day with `pending` entries. Otherwise records `no-new-material` without calling a model. The prompt carries scan results, a memory snapshot, pending staging dates/entry ids/batch id, and instructs merging into official long-term memory via `memory_*` without duplicating scanned facts or editing staging files.
-- **Explicit confirmation gate**: delivering records `pendingReceipt` (batch id, originating session, file fingerprints). After finishing, the same session must call `memory_keeper { action: "confirm-curation", batchId, slot, summary }`. Only the originating session can confirm; another session is refused even with the right batch id. Confirmation seals the ledger entries and pending receipt, but **archival waits until that session is idle**. Then keeper verifies original bytes, moves each raw file byte-for-byte into keeper's own `daily\archive\`, snapshots memory, writes a completed receipt and clears pending. If the model stops without confirming, the raw file changed, or fingerprints mismatch, nothing is archived and no completed receipt is written; pending work retries on a later tick. Archiving is moving, not deleting; unconfirmed entries never move.
-- **Manual update and manual update records (v2.2)**: the plugin detail page has a "Manual update" button calling `POST /api/manual-run`, which uses the same real curation entry point as `memory_keeper run` (it wakes a model and may write long-term memory, as the button states; no token or secret is accepted or returned). After every confirmed and archived manual curation, keeper appends a **manual update record** to `manualUpdates` in `state.json`: batch id, slot, completion time, summary, and the staged entries actually curated (id, fingerprint, source file). Pending-store reads subtract entries already covered by these records — even when those entries are still `pending` in the ledger because today's draft is not closed yet. When the scheduled curation runs at 23:30 it reads these records first: **if records exist it only processes the remaining unrecorded staged notes; if none exist it handles all pending notes as usual**. Manual records never close today's draft early; a manual run that closes a past day still archives it and writes a record, and a confirmed manual batch for a closed day is finished by the scheduled guard, while unconfirmed entries are neither modified nor archived.
-- **Receipts and audit**: `curation-receipt` reports before/after diff, audit warnings, per-file archive source/destination/sha256, and the confirmation summary. JSON/Markdown/latest live in `reports/`, last 30 kept by default. core > 64 KB, a topic > 32 KB, or duplicate core H2 headings are warnings only. Old v1 receipts remain readable.
-- **Plugin detail page status, settings and manual update (v2.1, extended in v2.2)**: shows live status (next beat, watermark, due/retry, dedicated session, latest run with per-step results, latest self-test and delivery test, pending batch, latest receipt, memory snapshot, daytime staging and injection state, manual update record summary), an environment checklist (official integration, workspace, four scripts, backup manifest, state file, core.md — missing items show the path and a fix hint), lets you edit five common settings: `timezone`, `hour`/`minute`, `scanHours`, `dailyInjectMaxChars`, and provides a "Manual update" button. Saving goes through DSH `configEditor` and restarts the plugin; the page reloads. Apart from the button triggering a real curation, reading status and editing settings never wakes a model or touches memory, and no secret is returned. Other advanced keys stay in the profile config. If the panel says the settings session has expired (设置接口的会话已失效), fully quit and reopen the DSH desktop app (the desktop page injection is captured only once at app start; from 2.2.1+ the token is reused across plugin reloads in the same process, so later hot updates no longer need a restart).
+- **Daytime staging**: sessions call `memory_daily_append` to append preferences, decisions, progress, or trivia to keeper's own store (by default `<workspace>/03-工具/记忆维护/daily/YYYY-MM-DD.md`). Raw text is append-only; each entry has a stable id, and `daily-ledger/` tracks fingerprints and `pending → confirmed → archived`.
+- **Reading staging**: `memory_daily_read` reads raw text by date, optionally filtered by entry id, count, or length. Staging is never treated as long-term memory directly.
+- **Live context injection**: through DSH `systemPrompt`, keeper injects a summary of today's unfinished staging, capped by `dailyInjectMaxChars` (set `0` to disable). Closed uncurated days appear only in nightly tasks, not in every prompt.
+- **Official integration preflight**: before a scheduled run, keeper checks read-only that official `dsh-soul-md` is present, enabled, version-compatible, and its memory path resolves. Any mismatch stops the run: no scripts, no model wake-up, and no watermark advance.
+- **Deterministic nightly four steps**: at the local time configured in the profile, keeper runs the workspace's backup, index rebuild, daily self-check, and recent-24-hour scan scripts in order, with bounded retry/backoff. Reload or uninstall interruption never counts as failure and never advances the watermark.
+- **Wake gating and confirmation gate**: the dedicated curation session is woken only when the scan finds new text or keeper's store has a closed day with `pending` entries; without material no model is called. The curation session must explicitly call `memory_keeper { action: "confirm-curation", batchId, slot, summary }`. Only the same session that started the batch may confirm. After confirmation, keeper waits until that session is idle, verifies raw-text fingerprints, moves raw files into `daily/archive/`, snapshots memory, and writes a completed receipt. Unconfirmed, modified, or mismatched files are never archived.
+- **Manual update and manual update records**: the plugin detail page has a "Manual update" button that calls the same real curation entry as `memory_keeper run` (it wakes a model and may write long-term memory). Every confirmed and archived manual curation appends a manual update record: batch id, slot, completion time, summary, and the staging entries actually curated. When the scheduled run fires at 23:30 it reads these records first: **if records exist, it only processes the remaining unrecorded staging entries; if none exist, it processes all pending staging entries as usual**. Manual records never close today's draft early.
+- **Receipts and audits**: `curation-receipt` records before/after differences (added/modified/removed, bytes, core headings), audit warnings, archive source/fingerprint, and the confirmation summary. JSON/Markdown/latest files live in `reports/` (latest 30 kept by default). Core > 64 KB, a single topic > 32 KB, or duplicate core H2 headings produce warnings only; memory is never edited automatically.
+- **Plugin detail page**: shows live status, next beat, watermark, pending batch, latest receipt, memory snapshot, staging/injection switches, and manual update records. It also lists environment checks (official integration, workspace, four scripts, backup manifest, state file, core) and lets you edit five common settings: `timezone`, `hour`/`minute`, `scanHours`, `dailyInjectMaxChars`. Reading status or changing settings never wakes a model or touches memory.
 
-## Tools
+## 2. How to install
 
-- `memory_keeper`: `status` (official link state, version, next beat, watermark, latest run, snapshot, own store summary, manual update record summary, injection state, recent errors), `audit` (read-only), `receipt` (latest completed receipt), `test` (deterministic four steps + test receipt; no wake, no watermark move, no archive), `test-delivery` (channel check only), `run` (manual real curation; wakes model and may edit long-term memory; skips entries already covered by manual update records and curates only the remaining unrecorded notes; optional `slot: "YYYY-MM-DD HH:mm"` also includes today's not-yet-archived draft), `confirm-curation` (for the curation session only; confirming and archiving a manual batch writes a manual update record).
-- `memory_daily_append`: `content` plus optional `section`, `topic`, `sessionId`. Rejects empty content, forged markers, or exceeding `dailyMaxBytes` (default 1 MiB).
-- `memory_daily_read`: `date` (YYYY-MM-DD, default active draft day), optional `entryId`, `maxChars`, `maxEntries`.
+### Prerequisites
 
-## Configuration
+1. DSH Desktop with `dsh` engine `^0.4.0-rc.1`; Node.js `>= 20.18`.
+2. Official `dsh-soul-md` `0.18.x` installed and enabled. Do not modify its source or its official long-term memory directory (`core.md`, `topics/`).
+3. **Four memory-maintenance scripts already exist in your workspace**: backup, index rebuild, daily self-check, and recent-24h scan. They are **not shipped with this repository**. Defaults are `迁移/sync-core.ps1`, `03-工具/工具输出/rebuild_index.js`, `03-工具/工具输出/daily-check.js`, and `03-工具/工具输出/scan24h.js`; override them with `scripts.backup`, `scripts.index`, `scripts.dailyCheck`, and `scripts.scan` (relative to `workspace` or absolute). Scripts must follow the output conventions in the source. A missing script or unexpected output fails the run and keeps the watermark; it never pretends to succeed.
+4. The backup script must write a valid `manifestFile` (default `MANIFEST.json`): it exists, parses, has `files > 0`, has a `syncedAt` no earlier than this run's start (5-second tolerance), and has an empty `failedItems`. Otherwise even exit code 0 is a failed backup. If your backup script writes elsewhere, configure `manifestFile` and make the self-check script read the same backup directory.
+5. The plugin has no third-party npm dependencies, but it is **not a turnkey memory module**: prepare or adapt the four workspace scripts before expecting scheduled runs to succeed.
 
-Set under the `memory-keeper` entry in the profile's `cordis.patch.yml`. Configure `workspace`, `timezone`, `hour`, `minute`, `sessionTitle`, and related keys as needed; unset keys use their defaults. The timezone, schedule, scan window, and injection cap can also be edited from the plugin detail page (same config, saved through `configEditor`; the plugin restarts).
+### Download and install
 
-- General: `workspace` (configured value, then `DSH_WORKSPACE`; the author's fallback `D:\DSH_DATA` is used only if neither is set, so configure your own directory), `timezone` (`America/Toronto`), `hour`/`minute` (code defaults 03:00; set 23:30 or whatever you need), `scanHours` (24), `maxAttempts` (3), `retryDelayMinutes` (15), `sessionTitle` (`记忆整理`), `maxReports` (30), `coreWarnBytes`, `topicWarnBytes`, `nodePath`, `powershellPath`.
-- Path defaults: `stateDir=<workspace>\03-工具\记忆维护`; `dailyDir=<stateDir>\daily`; `dailyArchiveDir=<dailyDir>\archive`; `dailyLedgerDir=<stateDir>\daily-ledger`; `reportsDir=<stateDir>\reports`; `corePath=%USERPROFILE%\.dsh\soul-md\memory\global\core.md`; `topicsDir` is `topics` beside core. Overridable with `dailyDir`, `dailyArchiveDir`, `dailyLedgerDir`, `dailyMaxBytes` (1048576), `dailyInjectMaxChars` (3200; 0 off), `dailyInjectOrder` (0.51), `corePath`, `topicsDir`, `reportsDir`, `scripts.backup/index/dailyCheck/scan`, `scanOut`, `indexOut`, `selectedPath`, `backupDir`, `manifestFile`.
-- **Official requirement**: enabled `dsh-soul-md` `0.18.x` visible through `configEditor`, with `memory.dir` resolvable (or derivable from `DSH_HOME`). Otherwise `memory_keeper status` reports the reason under the official link state.
-- **Workspace scripts requirement (important)**: the deterministic four steps run scripts already present in the user's workspace; they are **not shipped in this repository**. Defaults are `迁移\sync-core.ps1`, `03-工具\工具输出\rebuild_index.js`, `03-工具\工具输出\daily-check.js`, and `03-工具\工具输出\scan24h.js`. Override them with `scripts.backup`, `scripts.index`, `scripts.dailyCheck`, `scripts.scan` (relative to `workspace` or absolute). The scripts must follow the output conventions described here and in the source; a missing file or unexpected format fails the run without advancing the watermark. The backup step also validates `manifestFile`: `MANIFEST.json` must exist, parse, report `files > 0`, have a `syncedAt` no earlier than this run's start (5 s clock tolerance), and contain no `failedItems`; otherwise even exit code 0 is a failed backup. This plugin targets users who already have the memory-maintenance scripts in their DSH workspace; it is not a turnkey generic memory store.
-- **Relocation and Windows notes**: after moving or archiving workspace scripts, update `scripts.*` and `manifestFile` together, and make sure the self-check `daily-check.js` reads the same backup directory. For Chinese-containing `.ps1` scripts run by Windows PowerShell 5.1, save as **UTF-8 with BOM**. Cast strings written to JSON explicitly to `[string]` (for example `dshAppVersion`), otherwise PowerShell's extended properties are serialized too and the manifest balloons.
+1. Get the code in either way:
+   - Download the source archive (zip / tar.gz) for the current release from [GitHub Releases](https://github.com/jia-silence/dsh-memory-keeper/releases) and extract it locally, for example to `D:/（xxxx）/dsh-memory-keeper` (replace `（xxxx）` with your own path);
+   - or run `git clone https://github.com/jia-silence/dsh-memory-keeper.git` (Git required).
+2. In DSH plugin management, install and enable this local folder as a bundle (recommended).
+3. Manual installation (if plugin management is unavailable). In your profile directory (on Windows usually `%USERPROFILE%\.dsh\profiles\desktop`, i.e. your own `（xxxx）` location):
+   - add `"dsh-memory-keeper": "file:D:/（xxxx）/dsh-memory-keeper"` to `dependencies` in `package.json`;
+   - add `dsh-memory-keeper` to `dsh.profile.bundles`;
+   - under the `memory-keeper` entry of `cordis.patch.yml`, configure `workspace`, `scripts.*`, `manifestFile`, etc., keeping existing entries;
+   - reinstall/resolve dependencies in the profile directory (for example `pnpm install` or `npm install`, whichever your profile normally uses).
+4. Fully quit and reopen DSH. Confirm the tools `memory_keeper`, `memory_daily_append`, and `memory_daily_read` appear.
+5. Start read-only: `memory_keeper status` shows version, official integration, workspace, and scripts; `memory_keeper audit` is a read-only audit. `memory_keeper test` really refreshes the backup/index/self-check/scan files and writes a test receipt, but does not wake a model or advance the watermark; check config before running it.
+6. On first enable with no `lastHandledSlot`, keeper records the current watermark and does not replay beats that passed before installation. Upgrading from v1 keeps the existing `state.json` (`lastHandledSlot`, `sessionId`, historical receipts); old v1 staging files are not archived automatically.
 
-## Install and uninstall
+### Configuration and operation after installation
 
-1. Requires DSH Desktop (`dsh` engine `^0.4.0-rc.1`), Node.js 20.18+, and official `dsh-soul-md@0.18.x`; no third-party npm dependencies. Prepare the four workspace scripts described above as well.
-2. Install `dsh-memory-keeper` from the plugin market if listed, or clone `https://github.com/jia-silence/dsh-memory-keeper.git` and install locally: add `"dsh-memory-keeper": "file:D:/your/path/dsh-memory-keeper"` (or `link:` for development) to the profile `package.json` `dependencies`, add `dsh-memory-keeper` to `dsh.profile.bundles`, and enable the `memory-keeper` entry in `cordis.patch.yml`.
-3. Reload/restart DSH; confirm `memory_keeper`, `memory_daily_append`, `memory_daily_read` are registered. Start read-only with `memory_keeper status` / `audit`; `test` really refreshes backup/index/self-check/scan but does not edit memory.
-4. On first enable with no `lastHandledSlot`, keeper records the current watermark and does not replay an already-passed beat. Upgrading from v1 keeps the existing `state.json` (`lastHandledSlot`, `sessionId`, historical `lastReceipt`); old v1 staging files are not auto-archived.
-5. Uninstall: disable/remove `dsh-memory-keeper` from the profile and restart. Official `core.md` / `topics/` are untouched. Keeper's own `daily/`, `daily-ledger/`, `state.json`, `runs.jsonl`, and `reports/` under `<workspace>\03-工具\记忆维护\` are not auto-deleted; remove them yourself only after confirming they are no longer needed. `archive/` is retained raw source, not garbage.
+Configure under the `memory-keeper` entry in the profile's `cordis.patch.yml`. In this README, `（xxxx）` is a placeholder for **your** path, timezone, or account-specific value. The five common settings can also be edited on the plugin detail page (saved through DSH `configEditor`; the plugin restarts and the page refreshes).
 
-## Let another AI install or uninstall it for you
+```yaml
+memory-keeper:
+  workspace: D:/（xxxx）            # required: your DSH workspace
+  timezone: （xxxx）                # your IANA timezone; omitted uses the built-in default
+  hour: 23
+  minute: 30
+  scanHours: 24
+  scripts:
+    backup: 迁移/sync-core.ps1       # override with your own script path (relative to workspace or absolute)
+    index: 03-工具/工具输出/rebuild_index.js
+    dailyCheck: 03-工具/工具输出/daily-check.js
+    scan: 03-工具/工具输出/scan24h.js
+  manifestFile: 05-归档/迁移/备份/.dsh/MANIFEST.json
+```
 
-Hand the following prompt to another user's AI assistant (it needs local file/terminal access and this README):
+Common keys: `workspace` (configured value, then `DSH_WORKSPACE`, then a built-in fallback — always set your own), `timezone`, `hour`/`minute` (built-in default 03:00), `scanHours` (24), `dailyInjectMaxChars` (3200; `0` disables), `dailyInjectOrder` (0.51), `maxAttempts` (3), `retryDelayMinutes` (15), `sessionTitle` (`记忆整理`), `maxReports` (30), `coreWarnBytes`, `topicWarnBytes`, `nodePath`, `powershellPath`. Path defaults: `stateDir=<workspace>/03-工具/记忆维护`, containing `daily/`, `daily/archive/`, `daily-ledger/`, and `reports/`; `corePath` defaults to `.dsh/soul-md/memory/global/core.md` under your user directory, with `topicsDir` as the sibling `topics`. All of these can be overridden, including `dailyDir`, `dailyArchiveDir`, `dailyLedgerDir`, `dailyMaxBytes` (1048576), `scripts.*`, `scanOut`, `indexOut`, `selectedPath`, `backupDir`, and `manifestFile`.
+
+Tool quick reference:
+
+- `memory_keeper`: `status` (read-only status), `audit` (read-only audit), `receipt` (latest completed receipt), `test` (four deterministic steps only), `test-delivery` (session channel check), `run` (manual real curation, optional `slot: "YYYY-MM-DD HH:mm"`; wakes a model, may edit long-term memory, and skips entries already covered by manual update records), `confirm-curation` (for the curation session only).
+- `memory_daily_append`: append a daytime note with `content` and optional `section`, `topic`, `sessionId`; rejects empty text, forged markers, or content over `dailyMaxBytes`.
+- `memory_daily_read`: read by `date`, optionally `entryId`, `maxChars`, `maxEntries`.
+
+### Let another AI install and uninstall it for you
+
+Send this prompt to an AI assistant that can read/write local files and run terminal commands (it should be able to read this README and the Releases page):
 
 ```text
-Please install dsh-memory-keeper (https://github.com/jia-silence/dsh-memory-keeper) into my DeepSeek Harness. Start read-only: check prerequisites and show me anything missing before changing files; ask me about paths you cannot determine instead of guessing, and do not touch the contents of my long-term memory.
+Please install dsh-memory-keeper (https://github.com/jia-silence/dsh-memory-keeper) into my DeepSeek Harness. Start read-only: check prerequisites and show me anything missing before changing files; ask me about paths you cannot determine instead of guessing; never touch the contents of my long-term memory.
+
+My environment (confirm with me or replace with actual values):
+- DSH profile directory: %USERPROFILE%\.dsh\profiles\desktop (or （xxxx）)
+- My workspace: D:/（xxxx）
+- My four memory-maintenance script paths: backup (xxxx), index rebuild (xxxx), daily self-check (xxxx), scan (xxxx)
+- My timezone: （xxxx）
 
 Prerequisites:
 1. DSH Desktop with dsh engine ^0.4.0-rc.1; Node.js >= 20.18.
 2. Official dsh-soul-md 0.18.x installed and enabled (do not modify its source or memory directory).
-3. Four memory-maintenance scripts already exist in my workspace: backup, index rebuild, daily self-check, and recent-24h scan (default paths are under "Workspace scripts requirement" in the README; override scripts.backup/index/dailyCheck/scan and manifestFile for my own script paths). If I do not have these scripts, tell me what is missing; do not fake scripts or pretend the run can succeed.
-4. Confirm my profile directory (usually %USERPROFILE%\.dsh\profiles\desktop) and installation method; use DSH plugin management if the plugin market lists it, otherwise clone the repo and register it in the profile dependencies / dsh.profile.bundles per the README, configuring workspace, scripts.*, manifestFile, etc. in the memory-keeper entry of cordis.patch.yml while preserving existing settings.
+3. The four memory-maintenance scripts already exist in my workspace. If I do not have them, tell me what is missing; do not fake scripts or pretend a run can succeed.
+4. The MANIFEST.json written by the backup script must satisfy the validation rules in the README.
+
+Install steps:
+- Prefer downloading the current source archive from GitHub Releases, or git clone the repository to a local folder; do not overwrite my existing memory data.
+- Prefer installing the local folder as a bundle in DSH plugin management. For manual setup, add its file: path to the profile package.json dependencies, add dsh-memory-keeper to dsh.profile.bundles, configure workspace, timezone, scripts.*, and manifestFile under the memory-keeper entry of cordis.patch.yml, preserve existing settings, then reinstall dependencies.
+- Fully quit and reopen DSH (do not just refresh the page).
 
 Verify after installing:
-- Reload/restart DSH and confirm the three tools memory_keeper, memory_daily_append, memory_daily_read appear.
-- Run only read-only memory_keeper status / audit first to check version, official integration, scripts and backup manifest, and report the result to me; do not run the real curation `run` / the Manual update button automatically.
-- Open the Memory Keeper ("记忆整理") detail page in DSH plugin management and confirm status, environment checks, common settings, and the Manual update button render correctly (if the desktop page reports Failed to fetch, check that it is updated to v2.2+).
+- Confirm memory_keeper, memory_daily_append, and memory_daily_read appear.
+- Run only read-only memory_keeper status / audit and report the result to me. Do not run `run` or click the Manual update button unless I explicitly ask.
+- Open the Memory Keeper ("记忆整理") detail page in DSH plugin management and confirm status, environment checks, common settings, and the Manual update button render correctly.
 
 When uninstalling:
-- Disable and remove dsh-memory-keeper in DSH plugin management (or remove its profile dependency, bundle entry and cordis.patch.yml entry), restart, and confirm the three tools are gone;
-- Never delete official long-term memory (core.md, topics/). Keep keeper's daily/, daily-ledger/, state.json, reports/ etc. for now per the README, tell me where they are, and let me decide whether to delete them;
-- Ask me before deleting the cloned plugin directory.
+- Disable and remove dsh-memory-keeper in DSH plugin management (or remove its profile dependency, bundle entry, and cordis.patch.yml entry), fully restart, and confirm the three tools are gone.
+- Never delete official long-term memory (core.md, topics/). Let me decide what to do with keeper's daily/, daily/archive/, daily-ledger/, state.json, runs.jsonl, and reports/; first tell me where they are.
+- Ask me before deleting the cloned folder or any backup.
 ```
 
-## Tests
+### Complete uninstall
+
+1. In DSH plugin management, disable and remove `dsh-memory-keeper`. For a manual install, remove it from the profile `package.json` `dependencies`, `dsh.profile.bundles`, and the `memory-keeper` entry in `cordis.patch.yml`, then reinstall dependencies.
+2. Fully quit and reopen DSH; confirm `memory_keeper`, `memory_daily_append`, and `memory_daily_read` no longer appear.
+3. Delete the local cloned or extracted plugin folder (and any old version folder you kept).
+4. Optionally remove this plugin's data files (never deleted automatically): `daily/`, `daily/archive/`, `daily-ledger/`, `reports/`, `state.json`, and `runs.jsonl` under `<workspace>/03-工具/记忆维护/`, or your configured custom paths. `daily/archive/` is retained source material, not trash; delete it only when you are sure.
+5. **Do not delete official long-term memory** (`core.md`, `topics/`). Those belong to official `dsh-soul-md`, not to keeper.
+6. Optionally remove workspace scripts used only by this plugin; first check that nothing else depends on them.
+
+### Local tests (optional)
 
 ```powershell
 npm test   # node --test test/core.test.mjs test/daily.test.mjs test/official.test.mjs test/daily-runreal.test.mjs test/settings.test.mjs test/manual.test.mjs
 ```
 
-`core.test.mjs` covers scheduling, fallback, parsing, snapshots/audit, prompts and receipts. `daily.test.mjs` covers append-only storage, ids/fingerprints/ledger, legacy import, injection truncation, confirmation gate, archive verification and boundaries. `official.test.mjs` covers discovery/version/path validation. `daily-runreal.test.mjs` is an isolated end-to-end harness using a fake official package and fake session controller through real `runReal`/`confirmCuration`/`finalizePendingReceipt`/`apply`: prompt carries batch id, no confirmation means no archive, cross-session confirmation refused, original bytes preserved, archive + receipt, idempotency, dynamic injection, no-material silence, and zero side effects when integration preflight fails. `settings.test.mjs` covers settings validation (timezone/range/allow-list), token checks on the state API, read-only status without unrelated config fields, saving through a mock `configEditor` (allow-listed merge only, no write when unchanged), the manual-run endpoint, and the page-same-origin API base for desktop `dsh-app://app` pages. `manual.test.mjs` is an end-to-end sandbox covering a daytime manual update including today's draft, record-based filtering, next-day 23:30 automatic curation delivering only the remaining unrecorded entries, today's draft not closing early, manual/auto receipts, and the GUI status manual record summary.
+Tests cover scheduling, backup validation, prompts, receipts, the append-only staging store and confirmation gate, official preflight, isolated end-to-end curation, the settings API, and manual update records.
 
-## Version notes
+## 3. Troubleshooting guide
 
-- **2.2.0**: plugin detail page adds a "Manual update" button and real-run endpoint `POST /api/manual-run`; adds manual update records (`manualUpdates`), so the 23:30 automatic curation reads them first and only processes the remaining unrecorded staged entries without closing today's draft early; receipts include trigger and manual record summary; fixes same-origin API requests on DSH Desktop; adds `manual.test.mjs` and grows settings tests to 20.
-- **2.1.0**: plugin detail page adds status, environment checklist, and a five-setting panel (`client.js` + `settings.js`, `plugins.bundle.config` slot); saving goes through `configEditor` with allow-list validation; adds `settings.test.mjs`.
-- **2.0.5**: validates after backup that `MANIFEST.json` exists, is non-empty, parses, and was refreshed by this run, catching swallowed script errors and stale manifests; README adds workspace relocation and Windows PowerShell 5.1 encoding/JSON notes.
-- **2.0.4**: manual `run` accepts an optional `slot` and includes today's unarchived draft; an automatic retry after a failed manual run keeps the same scope. Busy detection now trusts the actual running state instead of a queued policy-change notice. Retry records include `trigger`. README, compatibility declaration, workspace-script requirements, and npm metadata updated.
-- **2.0.0**: merges `dsh-soul-md-staging`'s daytime staging into keeper's own store; official `dsh-soul-md` stays unmodified; adds injection, explicit confirmation gate, own archive/ledger; removes obsolete `daily-staging.js`. The previous 1.1.0-daily.1 prototype depended on a modified `dsh-soul-md` branch and is retired.
+### 1. After install/update, tools are still old or plugin management says a restart is required (package-moved)
+
+- **Symptoms**: status is `restart-required` with reason `package-moved`, or the version/tool behavior is stale; disable/re-enable alone does not change it.
+- **Cause**: DSH plugin management does not hot-load a package that was moved or replaced; the whole app must restart. The desktop page injection is also captured only once at app startup.
+- **Fix/verify**: confirm the plugin is enabled; **fully quit DSH Desktop (including tray/background processes) and reopen it**. Do not only refresh the page or toggle the plugin. On Windows, inspect `%APPDATA%\@deepseek-ai\dsh-desktop\plugin-operations\operations.jsonl` (your config directory may differ); if the latest records say `application` is `restart-required`, a full restart is required.
+
+### 2. Detail page says "no plugin settings API" or "the settings session has expired"
+
+- **Symptoms**: the settings area reports that it could not obtain the plugin settings entry, or that the settings session expired.
+- **Cause**: the page loaded without the plugin's injected settings token, or with a token from a previous app session. DSH Desktop captures page injections only at app start.
+- **Fix/verify**: refresh the page (for example `Ctrl+R`) or leave and reopen the detail page. If still failing, confirm the plugin is enabled and on `2.2.1+` (its token is reused across plugin reloads in the same process), then **fully quit and reopen DSH**. Version `2.2.2+` also fixes unreadable button text in dark themes.
+
+### 3. Detail page shows `Failed to fetch`
+
+- **Cause**: older versions requested `127.0.0.1` cross-origin from `dsh-app://app`, which CORS blocked.
+- **Fix/verify**: upgrade to `2.2.0+`, where the settings API uses a page-same-origin relative path forwarded by the desktop shell. Fully restart DSH after upgrading. If it still fails, check that the DSH host process and the plugin are running.
+
+### 4. `status` reports an official integration preflight failure
+
+- **Symptoms**: the official integration check says missing, disabled, wrong version, or memory path unresolved; nightly work stops.
+- **Fix/verify**: enable official `dsh-soul-md` `0.18.x` in the profile and make its `memory.dir` readable (or resolvable from `DSH_HOME`). Do not patch the official plugin's source to bypass this. Re-run `memory_keeper status`/`audit`; do not expect scheduled curation to work before the check passes.
+
+### 5. Missing scripts, wrong output format, or backup validation failure
+
+- **Symptoms**: run fails with missing script or non-zero exit, or `backup 产物校验失败`; the watermark does not advance.
+- **Cause**: the four scripts are not shipped here; or `MANIFEST.json` is missing, stale (`syncedAt` more than 5 seconds before this run's start), has `files = 0`, or has non-empty `failedItems`.
+- **Fix/verify**: point `scripts.backup/index/dailyCheck/scan` and `manifestFile` at your real scripts and manifest. The backup script must refresh that manifest and the self-check must read the same backup directory. Then run `memory_keeper test` (refreshes files but curates nothing) and inspect the step results in `status`.
+
+### 6. Windows PowerShell encoding or JSON anomalies
+
+- **Symptoms**: Chinese text in a `.ps1` becomes garbled under PowerShell 5.1, or `MANIFEST.json` balloons to hundreds of KB.
+- **Fix**: save Chinese-containing `.ps1` files as **UTF-8 with BOM**. Cast strings written to JSON explicitly to `[string]` (for example `dshAppVersion`) so PowerShell extended properties are not serialized. After moving a workspace, update `scripts.*` and `manifestFile` together, and make `daily-check.js` read the new backup directory.
+
+### 7. Curation ran but nothing was archived / no receipt appeared
+
+- **Cause**: the curation session did not call `confirm-curation`, or confirmation came from a different session; the raw text changed after delivery so fingerprints mismatch; or the session was not idle yet after confirmation.
+- **Fix/verify**: verify in the log that the curation session called `confirm-curation` with the right `batchId`. Use `memory_keeper status` to check `pendingReceipt` / latest receipt. Unconfirmed or modified batches stay pending for retry and never archive early or write a completed receipt. Do not hand-edit ledger state.
+
+### 8. After a manual update, the 23:30 run did not process the same staging entry again
+
+- **This is expected**: confirmed and archived manual curation writes a manual update record. At 23:30 keeper reads records first and only processes remaining unrecorded staging entries when records exist; with no records it processes all pending staging entries as usual. Today's draft is not closed early by manual records. Check the manual record summary in `memory_keeper status` / the detail page, and `memory_keeper receipt` for the trigger and record details.
+
+## License
 
 MIT License.
