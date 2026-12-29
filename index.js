@@ -16,7 +16,7 @@ import {
 } from './core.js';
 import {
   listDailyStore, appendDailyEntry, archiveDailyBatch, markBatchConfirmed, readDailyContent,
-  renderDailyStaging, dailyPendingSummary,
+  renderDailyStaging, dailyPendingSummary, sweepConfirmedClosed,
 } from './daily-store.js';
 import { inspectOfficial, OFFICIAL_PLUGIN_NAME, SUPPORTED_OFFICIAL_RANGE } from './official.js';
 import { createSettingsServer, publicConfig } from './settings.js';
@@ -28,10 +28,47 @@ const PLUGIN_TAG = 'dsh-memory-keeper';
 const MAX_OUTPUT_BYTES = 300_000;
 const activeChildren = new Set();
 
-function readPendingDaily(cfg, now = Date.now(), { includeHot = false } = {}) {
+function manualRecordedIds(manualUpdates) {
+  const ids = new Set();
+  if (!Array.isArray(manualUpdates)) return ids;
+  for (const rec of manualUpdates) {
+    for (const e of (Array.isArray(rec?.entries) ? rec.entries : [])) {
+      if (e && typeof e.id === 'string' && e.id) ids.add(e.id);
+    }
+    for (const f of (Array.isArray(rec?.files) ? rec.files : [])) {
+      for (const e of (Array.isArray(f?.entries) ? f.entries : [])) {
+        if (e && typeof e.id === 'string' && e.id) ids.add(e.id);
+      }
+    }
+  }
+  return ids;
+}
+
+function readPendingDaily(cfg, now = Date.now(), { includeHot = false, manualUpdates = [] } = {}) {
   const daily = listDailyStore(cfg, { now });
-  // 手动提前整理（例如白天验收或晚间提前收口）时，把今天尚未归档的热稿作为一个暂存日纳入本批。
-  // 自动整理仍只取已收口日期，避免白天热稿被提前归档后当天后续条目失去同批归属。
+  const recorded = manualRecordedIds(manualUpdates);
+  const meta = { manualRecords: Array.isArray(manualUpdates) ? manualUpdates.length : 0, manualSkippedEntries: 0 };
+  if (recorded.size > 0) {
+    const filterRow = (row) => {
+      if (!row) return row;
+      const pending = Array.isArray(row.pendingEntries) ? row.pendingEntries : [];
+      const stay = pending.filter((e) => !recorded.has(e.id));
+      if (stay.length === pending.length) return row;
+      return {
+        ...row, pendingEntries: stay, pendingCount: stay.length, entryIds: stay.map((e) => e.id),
+        confirmedCount: (Number(row.confirmedCount) || 0) + (pending.length - stay.length),
+        manualRecordedSkipped: pending.length - stay.length,
+      };
+    };
+    daily.all = (daily.all || []).map(filterRow);
+    daily.active = daily.active ? filterRow(daily.active) : daily.active;
+    daily.files = (daily.files || []).map(filterRow).filter((f) => f && f.pendingCount > 0);
+    // 只按 all 里的文件计一次；active 与 files 往往和 all 指向同一批文件，不能重复累加。
+    meta.manualSkippedEntries = (daily.all || []).reduce((n, row) => n + (Number(row?.manualRecordedSkipped) || 0), 0);
+  }
+  daily.manualRecorded = meta;
+  // 手动提前整理（例如白天验收或晚间提前收口）时，把今天尚未归档的热稿作为一个暂存日纳入本批；
+  // 已由手动更新记录覆盖的条目不重复整理，23:30 自动整理只拿剩下的 pending 条目。
   if (includeHot && daily.active && daily.active.pendingCount > 0
     && !daily.files.some((f) => f.date === daily.active.date)) {
     daily.files = [...daily.files, daily.active];
@@ -305,7 +342,8 @@ async function sessionBusy(ctx, sessionId, signal) {
  * 整理会话显式确认（confirm-curation）且空闲后，才归档本批原文并写前后差异完成回执。
  * 没确认、会话仍忙或归档校验失败时一律不动原文、不写完成回执，保留待重试。
  */
-async function finalizePendingReceipt(ctx, cfg, runtime, signal) {
+async function finalizePendingReceipt(ctx, cfg, runtime, signal, opts = {}) {
+  const now = typeof opts?.now === 'number' ? opts.now : Date.now();
   const loaded = loadStateFile(cfg.stateFile);
   const pending = loaded.state.pendingReceipt;
   if (!pending || !pending.before || !pending.sessionId) return null;
@@ -314,7 +352,7 @@ async function finalizePendingReceipt(ctx, cfg, runtime, signal) {
   try { busy = await sessionBusy(ctx, pending.sessionId, signal); } catch { return null; }
   if (busy) return null;
   let archived = [];
-  try { archived = archiveDailyBatch(cfg, pending); }
+  try { archived = archiveDailyBatch(cfg, pending, { now }); }
   catch (err) {
     runtime.lastError = `daily archive: ${String(err?.message ?? err).slice(0, 240)}`;
     appendLog(cfg, { kind: 'daily-archive-failed', slot: pending.slot, error: runtime.lastError });
@@ -328,26 +366,47 @@ async function finalizePendingReceipt(ctx, cfg, runtime, signal) {
     ...(archived.length ? { dailyArchived: archived } : {}),
   };
   const curation = { batchId: pending.batchId, confirmedAt: pending.confirmedAt, confirmedBy: pending.sessionId, summary: pending.confirmationSummary || '' };
+  const completedAt = new Date(now).toISOString();
+  let manualRecord = null;
+  if (pending.trigger === 'manual') {
+    const files = (Array.isArray(pending.dailyFiles) ? pending.dailyFiles : []).map((f) => {
+      const specs = Array.isArray(f.entrySpecs) ? f.entrySpecs : (Array.isArray(f.pendingEntries) ? f.pendingEntries : []);
+      return { date: f.date || '', name: f.name || '', entries: specs.map((e) => ({ id: e.id, sha256: e.sha256 || '' })) };
+    });
+    manualRecord = {
+      batchId: pending.batchId, slot: pending.slot, at: new Date(pending.at).toISOString(), completedAt,
+      confirmedAt: pending.confirmedAt, summary: pending.confirmationSummary || '',
+      files, entries: files.flatMap((f) => f.entries.map((e) => ({ date: f.date, id: e.id }))),
+    };
+  }
+  const trigger = pending.trigger === 'manual' ? 'manual' : 'auto';
   const report = persistReport(cfg, runtime, {
     kind: 'curation-receipt', slot: pending.slot, sessionId: pending.sessionId, status: 'completed',
-    before: pending.before, after, diff, warnings,
+    trigger, before: pending.before, after, diff, warnings,
     curation,
+    ...(manualRecord ? { manualUpdate: { at: completedAt, entries: manualRecord.entries.length, summary: manualRecord.summary } } : {}),
     ...dailyFields,
   });
   if (!report) return null;
   const fresh = loadStateFile(cfg.stateFile);
   if (fresh.error || fresh.state.pendingReceipt?.batchId !== pending.batchId) return null;
   fresh.state.lastReceipt = {
-    at: new Date().toISOString(), slot: pending.slot, sessionId: pending.sessionId,
+    at: completedAt, slot: pending.slot, sessionId: pending.sessionId,
     report: { md: report.mdFile, json: report.jsonFile }, diff, warnings,
     snapshot: snapshotSummary(after, cfg),
     curation,
     ...(archived.length ? { dailyArchived: archived } : {}),
+    ...(manualRecord ? { manualRecord } : {}),
   };
+  if (manualRecord) {
+    const prevRecords = Array.isArray(fresh.state.manualUpdates) ? fresh.state.manualUpdates : [];
+    fresh.state.manualUpdates = [...prevRecords, manualRecord].slice(-60);
+    fresh.state.lastManualUpdate = manualRecord;
+  }
   delete fresh.state.pendingReceipt;
   saveStateFile(cfg.stateFile, fresh.state);
-  appendLog(cfg, { kind: 'curation-receipt', slot: pending.slot, sessionId: pending.sessionId, batchId: pending.batchId, diff, warnings, dailyArchived: archived, report: report.mdFile });
-  return { ...report, kind: 'curation-receipt', status: 'completed', diff, warnings, slot: pending.slot, sessionId: pending.sessionId, batchId: pending.batchId, curation, ...dailyFields };
+  appendLog(cfg, { kind: 'curation-receipt', slot: pending.slot, sessionId: pending.sessionId, batchId: pending.batchId, trigger: pending.trigger || 'auto', diff, warnings, dailyArchived: archived, ...(manualRecord ? { manualRecordedEntries: manualRecord.entries.length } : {}), report: report.mdFile });
+  return { ...report, kind: 'curation-receipt', status: 'completed', diff, warnings, slot: pending.slot, sessionId: pending.sessionId, batchId: pending.batchId, curation, ...dailyFields, ...(manualRecord ? { manualRecord } : {}) };
 }
 
 /**
@@ -429,7 +488,8 @@ async function runReal(ctx, cfg, runtime, opts, lifeSignal) {
       slot = opts.slot || latestDueSlot(Date.now(), cfg.timezone, cfg.hour, cfg.minute);
       attempt = state.retry && state.retry.slot === slot ? Math.min((Number(state.retry.attempts) || 0) + 1, cfg.maxAttempts) : 1;
     }
-    appendLog(cfg, { kind: 'run-start', trigger, slot, attempt });
+    const priorManualRecords = Array.isArray(state.manualUpdates) ? state.manualUpdates.length : 0;
+    appendLog(cfg, { kind: 'run-start', trigger, slot, attempt, manualRecords: priorManualRecords });
     const beforeSnap = collectMemorySnapshot(cfg);
     let pipe = { ok: false, steps: [], scan: null, error: '' };
     const scheduleFailure = async (error) => {
@@ -453,7 +513,9 @@ async function runReal(ctx, cfg, runtime, opts, lifeSignal) {
     }
     if (!pipe.ok) return await scheduleFailure(pipe.error);
     const manualRetry = trigger === 'auto' && state.retry?.slot === slot && state.retry?.trigger === 'manual';
-    const daily = readPendingDaily(cfg, clockNow, { includeHot: trigger === 'manual' || manualRetry });
+    try { sweepConfirmedClosed(cfg, { now: clockNow }); }
+    catch (err) { appendLog(cfg, { kind: 'daily-sweep-failed', error: String(err?.message ?? err).slice(0, 300) }); }
+    const daily = readPendingDaily(cfg, clockNow, { includeHot: trigger === 'manual' || manualRetry, manualUpdates: state.manualUpdates });
     if (daily.error) return await scheduleFailure(`读取白天暂存目录失败：${daily.error}`);
     if (pipe.scan.textEvents <= 0 && daily.files.length === 0) {
       const afterSnap = collectMemorySnapshot(cfg);
@@ -488,10 +550,15 @@ async function runReal(ctx, cfg, runtime, opts, lifeSignal) {
     });
     state.lastHandledSlot = slot; state.retry = null; state.sessionId = sessionId;
     state.lastRun = { at: new Date().toISOString(), trigger, slot, attempt, status: 'delivered', sessionId, steps: pipe.steps, scan: pipe.scan, report: deliveredReport ? { md: deliveredReport.mdFile, json: deliveredReport.jsonFile } : null, before: beforeSnap, dailyPending: daily };
-    state.pendingReceipt = { batchId, slot, sessionId, at: clockNow, before: beforeSnap, dailyFiles: daily.files, confirmedAt: null };
+    const batchFiles = daily.files.map((f) => ({
+      ...f,
+      entrySpecs: (Array.isArray(f.entrySpecs) ? f.entrySpecs : (f.pendingEntries || []).map((e) => ({ id: e.id, sha256: e.sha256 }))),
+    }));
+    state.pendingReceipt = { batchId, slot, sessionId, at: clockNow, before: beforeSnap, dailyFiles: batchFiles, trigger: (trigger === 'manual' || manualRetry) ? 'manual' : 'auto', confirmedAt: null };
     saveStateFile(cfg.stateFile, state);
-    appendLog(cfg, { kind: 'run-done', trigger, slot, attempt, status: 'delivered', sessionId, batchId, scan: pipe.scan, dailyPending: daily.files.map((f) => f.name) });
-    return { ok: true, delivered: true, sessionId, text: `记忆整理 ${slot} 已把整理任务（批次 ${batchId}）投给「${cfg.sessionTitle}」会话（${sessionId}）。\n${stepsText(pipe.steps)}\n扫描：${pipe.scan.sessions} 会话 / ${pipe.scan.textEvents} 条文本 → ${cfg.scanOut}\n白天暂存：${dailyPendingSummary(daily)}。\n记忆快照：${snapshotSummary(beforeSnap, cfg)}\n回执：${deliveredReport ? deliveredReport.mdFile : '（写入失败，见日志）'}。只有该会话调用 confirm-curation 明确确认后，才归档本批原文并写完成回执；没确认则原文保留，下一拍重试。` };
+    appendLog(cfg, { kind: 'run-done', trigger, slot, attempt, status: 'delivered', sessionId, batchId, scan: pipe.scan, dailyPending: daily.files.map((f) => f.name), manualRecords: priorManualRecords, manualSkippedEntries: daily.manualRecorded?.manualSkippedEntries || 0 });
+    const manualNote = daily.manualRecorded?.manualSkippedEntries ? `；已按手动更新记录跳过 ${daily.manualRecorded.manualSkippedEntries} 条已整理条目` : (daily.manualRecorded?.manualRecords ? `；已读取 ${daily.manualRecorded.manualRecords} 条手动更新记录，无剩余重复条目` : '');
+    return { ok: true, delivered: true, sessionId, text: `记忆整理 ${slot} 已把整理任务（批次 ${batchId}）投给「${cfg.sessionTitle}」会话（${sessionId}）。\n${stepsText(pipe.steps)}\n扫描：${pipe.scan.sessions} 会话 / ${pipe.scan.textEvents} 条文本 → ${cfg.scanOut}\n白天暂存：${dailyPendingSummary(daily)}${manualNote}。\n记忆快照：${snapshotSummary(beforeSnap, cfg)}\n回执：${deliveredReport ? deliveredReport.mdFile : '（写入失败，见日志）'}。只有该会话调用 confirm-curation 明确确认后，才归档本批原文并写完成回执；没确认则原文保留，下一拍重试。` };
   } finally {
     releaseLock(cfg, lock.token);
   }
@@ -586,8 +653,10 @@ function statusSummary(ctx, cfg, runtime) {
   if (state.lastTest?.steps?.length) lines.push(`  自检步骤：\n${stepsText(state.lastTest.steps)}`);
   lines.push(`最近投递测试：${state.lastDeliveryTest ? `${state.lastDeliveryTest.at} ${state.lastDeliveryTest.ok ? '已投递' : '失败'} session=${state.lastDeliveryTest.sessionId || ''}${state.lastDeliveryTest.error ? ' error=' + tail(state.lastDeliveryTest.error, 240) : ''}` : '尚未'}`);
   lines.push(`当前记忆快照：${snapshotSummary(liveSnap, cfg)}`);
-  const daily = readPendingDaily(cfg);
+  const daily = readPendingDaily(cfg, now, { manualUpdates: state.manualUpdates });
   lines.push(`白天暂存（keeper 自有库）：${dailyPendingSummary(daily)}`);
+  const manualRecords = Array.isArray(state.manualUpdates) ? state.manualUpdates : [];
+  lines.push(`手动更新记录：${manualRecords.length ? `${manualRecords.length} 条（最近 ${manualRecords[manualRecords.length - 1].completedAt} slot=${manualRecords[manualRecords.length - 1].slot}，已记录 ${manualRecords.reduce((n, r) => n + (Array.isArray(r.entries) ? r.entries.length : 0), 0)} 条）；自动整理会跳过已记录条目，只整理剩余暂存` : '无'}`);
   lines.push(`注入：${cfg.dailyInjectMaxChars > 0 ? `开，上限 ${cfg.dailyInjectMaxChars} 字符，order ${cfg.dailyInjectOrder}（动态读取，不写入 core/topics）` : '关（dailyInjectMaxChars=0）'}`);
   if (state.pendingReceipt?.before) {
     const p = state.pendingReceipt;
@@ -678,7 +747,9 @@ function guiStatus(ctx, cfg, runtime) {
   })();
   const official = { ok: Boolean(rawOfficial.ok), code: rawOfficial.code || '', reason: rawOfficial.reason || '', version: rawOfficial.version || '' };
   const liveSnap = collectMemorySnapshot(cfg);
-  const daily = readPendingDaily(cfg);
+  const daily = readPendingDaily(cfg, now, { manualUpdates: state.manualUpdates });
+  const manualRecords = Array.isArray(state.manualUpdates) ? state.manualUpdates : [];
+  const lastManual = manualRecords.length ? manualRecords[manualRecords.length - 1] : null;
   const dueText = ({
     'not-due': '还没到下一拍',
     'due': `到点/补跑待执行：${due.slot}（第 ${due.attempt} 次）`,
@@ -753,6 +824,17 @@ function guiStatus(ctx, cfg, runtime) {
     daily: {
       summary: dailyPendingSummary(daily), activeDate: daily.active?.date || '', activePending: Number(daily.active?.pendingCount) || 0,
       closed: (daily.files || []).map((f) => ({ name: String(f.name || ''), date: String(f.date || ''), pendingCount: Number(f.pendingCount) || 0 })).slice(0, 30),
+      manualSkippedEntries: Number(daily.manualRecorded?.manualSkippedEntries) || 0,
+    },
+    manualUpdates: {
+      count: manualRecords.length,
+      recordedEntries: manualRecords.reduce((n, r) => n + (Array.isArray(r.entries) ? r.entries.length : 0), 0),
+      skippedEntries: Number(daily.manualRecorded?.manualSkippedEntries) || 0,
+      last: lastManual ? {
+        batchId: lastManual.batchId || '', slot: lastManual.slot || '', completedAt: lastManual.completedAt || lastManual.at || '',
+        entries: Array.isArray(lastManual.entries) ? lastManual.entries.length : 0,
+        summary: String(lastManual.summary || '').slice(0, 300),
+      } : null,
     },
     injection: { enabled: cfg.dailyInjectMaxChars > 0, maxChars: cfg.dailyInjectMaxChars, order: cfg.dailyInjectOrder },
     checks: guiChecks(cfg, runtime, official, loaded),
@@ -778,6 +860,8 @@ function startLoop(ctx, cfg, runtime) {
       if (!runtime.busy) {
         const loaded = loadStateFile(cfg.stateFile);
         if (loaded.state.pendingReceipt) await withBusy(runtime, () => finalizePendingReceipt(ctx, cfg, runtime, life.signal));
+        try { sweepConfirmedClosed(cfg, { now: Date.now() }); }
+        catch (err) { appendLog(cfg, { kind: 'daily-sweep-failed', error: String(err?.message ?? err).slice(0, 300) }); }
         const fresh = loadStateFile(cfg.stateFile);
         const due = computeDue(fresh.state, Date.now(), cfg);
         if (due.due) await withBusy(runtime, () => runReal(ctx, cfg, runtime, { trigger: 'auto' }, life.signal));
@@ -995,6 +1079,10 @@ export function apply(ctx, config) {
           pluginCtx: ctx,
           getConfig: () => publicConfig(cfg),
           getStatus: () => guiStatus(ctx, cfg, runtime),
+          onManualRun: () => withBusy(runtime, () => {
+            try { appendLog(cfg, { kind: 'manual-run-request' }); } catch { /* ignore */ }
+            return runReal(ctx, cfg, runtime, { trigger: 'manual' }, runtime.signal);
+          }),
           log: (message) => { try { console.warn(message); } catch { /* ignore */ } },
         });
         return () => { try { server?.dispose(); } catch { /* ignore */ } };

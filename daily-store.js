@@ -294,69 +294,136 @@ export function listDailyStore(cfg, { now = Date.now() } = {}) {
   return result;
 }
 
-/** 把一批（已由整理会话确认的）文件里的原始字节移入 archive。任何校验不过都抛错，不写完成回执。 */
+function isEntryLevelSpec(spec) {
+  return Array.isArray(spec?.entrySpecs);
+}
+
+function archiveOne(cfg, spec, pending, { now, nowIso, activeDay, fromSweep }) {
+  const p = dailyPaths(cfg, spec.date);
+  const entryLevel = fromSweep || isEntryLevelSpec(spec);
+  // 热稿（今天还没收口）永不归档：手动提前整理确认后只把条目标 confirmed，原文留在 pending。
+  if (spec.date === activeDay) return null;
+  // 幂等／断点续作：上次已把这一天移入 archive 并记账，只是后续某天失败或回执未落盘。
+  if (!fs.existsSync(p.file) && fs.existsSync(p.archiveFile)) {
+    const prior = loadDailyLedger(cfg, spec.date);
+    const led = prior.ledger;
+    const specIds = (spec.entrySpecs || []).map((e) => e.id);
+    const sourceMatches = entryLevel
+      ? (led?.archive?.sourceSha256 === spec.sha256 || (specIds.length > 0 && Array.isArray(led?.entries) && specIds.every((id) => led.entries.some((e) => e.id === id && e.status === 'archived'))))
+      : led?.archive?.sourceSha256 === spec.sha256;
+    if (!prior.error && sourceMatches
+      && led.entries.length > 0 && led.entries.every((e) => e.status === 'archived')) {
+      return {
+        date: spec.date, name: p.name, from: p.file, to: p.archiveFile, bytes: Number(spec.bytes) || fs.statSync(p.archiveFile).size,
+        sha256: spec.sha256, entries: led.entries.length, entryIds: led.entries.map((e) => e.id),
+        action: 'already-archived', archivedAt: led.archive.at || nowIso,
+      };
+    }
+  }
+  const info = ensureDaily(cfg, spec.date, { now });
+  if (!info.exists) throw new Error(`暂存原文不存在：${spec.name || spec.date}`);
+  let archiveSha = spec.sha256;
+  if (entryLevel) {
+    const list = Array.isArray(spec.entrySpecs) ? spec.entrySpecs : [];
+    for (const es of list) {
+      const cur = info.entries.find((e) => e.id === es.id);
+      if (!cur || cur.sha256 !== es.sha256) throw new Error(`${info.name} 在投递后内容发生变化，拒绝归档；原文保留待下次整理`);
+    }
+    const notConfirmed = info.entries.filter((e) => e.status !== 'confirmed');
+    if (notConfirmed.length) {
+      // 期间又追加了新条目（仍是 pending）：这不是篡改，只是本批之外还有剩余，留着下一拍整理。
+      if (info.sha256 !== spec.sha256) return null;
+      throw new Error(`${info.name} 仍有 ${notConfirmed.length} 条未确认，拒绝归档`);
+    }
+    archiveSha = info.sha256;
+  } else {
+    if (info.sha256 !== spec.sha256) throw new Error(`${info.name} 在投递后内容发生变化，拒绝归档；原文保留待下次整理`);
+    const notConfirmed = info.entries.filter((e) => e.status !== 'confirmed');
+    if (notConfirmed.length) throw new Error(`${info.name} 仍有 ${notConfirmed.length} 条未确认，拒绝归档`);
+  }
+  const srcBuf = fs.readFileSync(info.file);
+  if (sha256(srcBuf) !== archiveSha) throw new Error(`${info.name} 读取时指纹不一致，拒绝归档`);
+  fs.mkdirSync(cfg.dailyArchiveDir, { recursive: true });
+  let action = 'renamed';
+  let archiveBytes = srcBuf.length;
+  if (!fs.existsSync(info.archiveFile)) {
+    try { fs.renameSync(info.file, info.archiveFile); }
+    catch (err) {
+      if (err?.code !== 'EXDEV') throw err;
+      action = 'copied-then-removed';
+      fs.writeFileSync(info.archiveFile, srcBuf);
+      if (sha256(fs.readFileSync(info.archiveFile)) !== archiveSha) throw new Error(`${info.name} 归档副本校验失败，原件保留`);
+      fs.unlinkSync(info.file);
+    }
+    if (sha256(fs.readFileSync(info.archiveFile)) !== archiveSha) throw new Error(`${info.name} 归档后指纹不一致，请人工检查`);
+  } else {
+    action = 'appended';
+    const beforeBuf = fs.readFileSync(info.archiveFile);
+    const prefix = beforeBuf.length && beforeBuf[beforeBuf.length - 1] !== 0x0a ? Buffer.from('\n') : Buffer.alloc(0);
+    fs.appendFileSync(info.archiveFile, Buffer.concat([prefix, srcBuf]));
+    const afterBuf = fs.readFileSync(info.archiveFile);
+    const expectedSize = beforeBuf.length + prefix.length + srcBuf.length;
+    if (afterBuf.length !== expectedSize || !afterBuf.subarray(afterBuf.length - srcBuf.length).equals(srcBuf)) {
+      throw new Error(`${info.name} 归档追加校验失败；暂存原件 ${info.file} 仍保留，请人工检查`);
+    }
+    archiveBytes = afterBuf.length;
+    fs.unlinkSync(info.file);
+  }
+  const ledger = { ...info.ledger, updatedAt: nowIso, archive: { action, at: nowIso, file: info.archiveFile, bytes: archiveBytes, sourceSha256: archiveSha, archiveSha256: sha256(fs.readFileSync(info.archiveFile)) }, entries: info.ledger.entries.map((e) => ({ ...e, status: 'archived', archivedAt: nowIso, archiveFile: info.archiveFile })) };
+  saveLedger(cfg, spec.date, ledger);
+  return {
+    date: spec.date, name: info.name, from: info.file, to: info.archiveFile, bytes: srcBuf.length, sha256: archiveSha,
+    entries: info.entries.length, entryIds: info.entries.map((e) => e.id), action, archivedAt: nowIso,
+  };
+}
+
+/**
+ * 把一批（已由整理会话确认的）文件里的原始字节移入 archive。任何校验不过都抛错，不写完成回执。
+ * entrySpecs 是条目级批次（v2.2+）：允许同一热稿分批确认，只归档已收口且全部条目标 confirmed 的文件。
+ * 旧批次没有 entrySpecs，仍按整文件 sha 严格核对，保持旧账本与测试兼容。
+ */
 export function archiveDailyBatch(cfg, pending, { now = Date.now() } = {}) {
   if (!pending?.confirmedAt) throw new Error('本批还没有整理会话的显式确认，不能归档');
   const specs = Array.isArray(pending?.files) ? pending.files : (Array.isArray(pending?.dailyFiles) ? pending.dailyFiles : []);
   const archived = [];
   const nowIso = iso(now);
+  const tz = cfg.timezone || DEFAULT_TZ;
+  const activeDay = memoryDayKey(now, tz, cfg.hour, cfg.minute);
+  const processed = new Set();
   for (const spec of specs) {
-    // 幂等／断点续作：上次已把这一天移入 archive 并记账，只是后续某天失败或回执未落盘。
-    const p = dailyPaths(cfg, spec.date);
-    if (!fs.existsSync(p.file) && fs.existsSync(p.archiveFile)) {
-      const prior = loadDailyLedger(cfg, spec.date);
-      const led = prior.ledger;
-      if (!prior.error && led?.archive?.sourceSha256 === spec.sha256
-        && led.entries.length > 0 && led.entries.every((e) => e.status === 'archived')) {
-        archived.push({
-          date: spec.date, name: p.name, from: p.file, to: p.archiveFile, bytes: Number(spec.bytes) || fs.statSync(p.archiveFile).size,
-          sha256: spec.sha256, entries: led.entries.length, entryIds: led.entries.map((e) => e.id),
-          action: 'already-archived', archivedAt: led.archive.at || nowIso,
-        });
-        continue;
-      }
+    if (!spec?.date || processed.has(spec.date)) continue;
+    processed.add(spec.date);
+    const out = archiveOne(cfg, spec, pending, { now, nowIso, activeDay, fromSweep: false });
+    if (out) archived.push(out);
+  }
+  // 扫尾：已收口、全部条目 confirmed 但还没归档的遗留文件（例如上次 finalize 时还有未确认新条目，
+  // 后来被手动批次补齐，或旧版本留下的 confirmed 文件）。
+  let status = null;
+  try { status = listDailyStore(cfg, { now }); } catch { status = null; }
+  if (status && !status.error) {
+    for (const row of status.all) {
+      if (!row.closed || row.hot || processed.has(row.date)) continue;
+      if (!(row.entriesCount > 0) || row.pendingCount > 0 || row.confirmedCount !== row.entriesCount) continue;
+      const spec = {
+        date: row.date, name: row.name, bytes: row.bytes, sha256: row.sha256,
+        entryIds: row.entries.map((e) => e.id), entrySpecs: row.entries.map((e) => ({ id: e.id, sha256: e.sha256 })),
+      };
+      try {
+        const out = archiveOne(cfg, spec, pending, { now, nowIso, activeDay, fromSweep: true });
+        if (out) archived.push(out);
+      } catch { /* 遗留文件归档失败不阻塞本批回执；下一拍会再试 */ }
     }
-    const info = ensureDaily(cfg, spec.date, { now });
-    if (!info.exists) throw new Error(`暂存原文不存在：${spec.name || spec.date}`);
-    if (info.sha256 !== spec.sha256) throw new Error(`${info.name} 在投递后内容发生变化，拒绝归档；原文保留待下次整理`);
-    const notConfirmed = info.entries.filter((e) => e.status !== 'confirmed');
-    if (notConfirmed.length) throw new Error(`${info.name} 仍有 ${notConfirmed.length} 条未确认，拒绝归档`);
-    const srcBuf = fs.readFileSync(info.file);
-    if (sha256(srcBuf) !== spec.sha256) throw new Error(`${info.name} 读取时指纹不一致，拒绝归档`);
-    fs.mkdirSync(cfg.dailyArchiveDir, { recursive: true });
-    let action = 'renamed';
-    let archiveBytes = srcBuf.length;
-    if (!fs.existsSync(info.archiveFile)) {
-      try { fs.renameSync(info.file, info.archiveFile); }
-      catch (err) {
-        if (err?.code !== 'EXDEV') throw err;
-        action = 'copied-then-removed';
-        fs.writeFileSync(info.archiveFile, srcBuf);
-        if (sha256(fs.readFileSync(info.archiveFile)) !== spec.sha256) throw new Error(`${info.name} 归档副本校验失败，原件保留`);
-        fs.unlinkSync(info.file);
-      }
-      if (sha256(fs.readFileSync(info.archiveFile)) !== spec.sha256) throw new Error(`${info.name} 归档后指纹不一致，请人工检查`);
-    } else {
-      action = 'appended';
-      const beforeBuf = fs.readFileSync(info.archiveFile);
-      const prefix = beforeBuf.length && beforeBuf[beforeBuf.length - 1] !== 0x0a ? Buffer.from('\n') : Buffer.alloc(0);
-      fs.appendFileSync(info.archiveFile, Buffer.concat([prefix, srcBuf]));
-      const afterBuf = fs.readFileSync(info.archiveFile);
-      const expectedSize = beforeBuf.length + prefix.length + srcBuf.length;
-      if (afterBuf.length !== expectedSize || !afterBuf.subarray(afterBuf.length - srcBuf.length).equals(srcBuf)) {
-        throw new Error(`${info.name} 归档追加校验失败；暂存原件 ${info.file} 仍保留，请人工检查`);
-      }
-      archiveBytes = afterBuf.length;
-      fs.unlinkSync(info.file);
-    }
-    const ledger = { ...info.ledger, updatedAt: nowIso, archive: { action, at: nowIso, file: info.archiveFile, bytes: archiveBytes, sourceSha256: spec.sha256, archiveSha256: sha256(fs.readFileSync(info.archiveFile)) }, entries: info.ledger.entries.map((e) => ({ ...e, status: 'archived', archivedAt: nowIso, archiveFile: info.archiveFile })) };
-    saveLedger(cfg, spec.date, ledger);
-    archived.push({
-      date: spec.date, name: info.name, from: info.file, to: info.archiveFile, bytes: srcBuf.length, sha256: spec.sha256,
-      entries: info.entries.length, entryIds: info.entries.map((e) => e.id), action, archivedAt: nowIso,
-    });
   }
   return archived;
+}
+
+/** 只归档“已收口且全部条目已确认”的文件；用于心跳与每次运行前的扫尾。 */
+export function sweepConfirmedClosed(cfg, { now = Date.now() } = {}) {
+  let rows = [];
+  try { rows = listDailyStore(cfg, { now }).all.filter((r) => r.closed && !r.hot && r.entriesCount > 0 && r.pendingCount === 0 && r.confirmedCount === r.entriesCount); }
+  catch { rows = []; }
+  if (rows.length === 0) return [];
+  return archiveDailyBatch(cfg, { confirmedAt: iso(now), files: [] }, { now });
 }
 
 /** 整理会话确认前：核对原文指纹，把 pending 条目标 confirmed（幂等）。 */
@@ -367,16 +434,26 @@ export function markBatchConfirmed(cfg, pending, { summary = '', now = Date.now(
   for (const spec of specs) {
     const info = ensureDaily(cfg, spec.date, { now });
     if (!info.exists) throw new Error(`暂存原文不存在：${spec.name || spec.date}`);
-    if (info.sha256 !== spec.sha256) throw new Error(`${info.name} 在投递后内容发生变化，不能确认本批；原文保留待下次整理`);
-    const ids = new Set(spec.entryIds || []);
-    for (const id of ids) if (!info.entries.some((e) => e.id === id)) throw new Error(`${info.name} 缺少本批登记条目 ${id}，不能确认`);
-    const alreadyOther = info.entries.find((e) => e.status === 'confirmed' && e.batchId && e.batchId !== pending.batchId);
+    let ids;
+    if (isEntryLevelSpec(spec)) {
+      ids = new Set();
+      for (const es of spec.entrySpecs) {
+        const cur = info.entries.find((e) => e.id === es.id);
+        if (!cur) throw new Error(`${info.name} 缺少本批登记条目 ${es.id}，不能确认`);
+        if (cur.sha256 !== es.sha256) throw new Error(`${info.name} 在投递后内容发生变化，不能确认本批；原文保留待下次整理`);
+        ids.add(es.id);
+      }
+    } else {
+      if (info.sha256 !== spec.sha256) throw new Error(`${info.name} 在投递后内容发生变化，不能确认本批；原文保留待下次整理`);
+      ids = new Set(spec.entryIds || []);
+      for (const id of ids) if (!info.entries.some((e) => e.id === id)) throw new Error(`${info.name} 缺少本批登记条目 ${id}，不能确认`);
+    }
+    const alreadyOther = info.entries.find((e) => ids.has(e.id) && e.status === 'confirmed' && e.batchId && e.batchId !== pending.batchId);
     if (alreadyOther) throw new Error(`${info.name} 的条目 ${alreadyOther.id} 已被另一批确认，不能重复确认`);
-    plans.push({ spec, info });
+    plans.push({ spec, info, ids });
   }
   let confirmed = 0;
-  for (const { spec, info } of plans) {
-    const ids = new Set(spec.entryIds || []);
+  for (const { spec, info, ids } of plans) {
     const ledger = {
       ...info.ledger,
       updatedAt: nowIso,

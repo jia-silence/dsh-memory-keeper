@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const VERSION = '2.1.0';
+export const VERSION = '2.2.0';
 export const DEFAULT_TZ = 'America/Toronto';
 export const DEFAULT_HOUR = 3;
 export const DEFAULT_MINUTE = 0;
@@ -336,6 +336,8 @@ function renderReportMarkdown(report, cfg) {
     ...(report.dailyPending ? ['', '## 白天暂存（keeper 自有库 → archive）', `- 唤醒时待整理：${report.dailyPending.files?.length || 0} 个暂存日${report.dailyPending.files?.length ? '：' + report.dailyPending.files.map((f) => `${f.name}（${f.pendingCount ?? f.entries} 条待处理 / ${f.bytes} 字节）`).join('、') : ''}`] : []),
     ...(report.dailyArchived ? [`- 整理后归档：${report.dailyArchived.length ? report.dailyArchived.map((f) => `${f.name} → archive（${f.bytes} 字节 / ${f.action}）`).join('、') : '无'}`] : []),
     ...(report.curation ? [`- 整理会话确认：${report.curation.confirmedBy || ''}${report.curation.summary ? ' — ' + report.curation.summary : ''}`] : []),
+    ...(report.trigger ? [`- 触发方式：${report.trigger === 'manual' ? '手动更新' : '定时自动'}`] : []),
+    ...(report.manualUpdate ? [`- 手动更新记录：已记入 ${report.manualUpdate.entries} 条暂存条目（${report.manualUpdate.at}）${report.manualUpdate.summary ? ' — ' + report.manualUpdate.summary : ''}`] : []),
     '',
     '> 回执只记录插件实际观察到的步骤与文件指纹；内容判断是否准确，以整理会话的回报和记忆原文为准。',
     '',

@@ -47,6 +47,7 @@ window.__ModuleLoader__.load({
 [data-dsh-memory-keeper] .mk-banner.ok{background:rgba(18,183,106,.12);color:#067647}
 [data-dsh-memory-keeper] .mk-banner.info{background:var(--dsw-alias-bg-skeleton,rgba(127,127,127,.12));color:inherit}
 [data-dsh-memory-keeper] .mk-banner.warn{background:rgba(247,144,9,.14);color:#b54708}
+[data-dsh-memory-keeper] .mk-manual-result{white-space:pre-wrap;word-break:break-word;max-height:240px;overflow:auto}
 [data-dsh-memory-keeper] .mk-error-text{color:#b42318;margin-top:4px}
 [data-dsh-memory-keeper] .mk-steps{margin:8px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:4px}
 [data-dsh-memory-keeper] .mk-step{display:flex;gap:6px;flex-wrap:wrap;align-items:baseline;font-size:12px;line-height:18px}
@@ -106,7 +107,10 @@ window.__ModuleLoader__.load({
       }
       const u = new URL(page.url, window.location.origin);
       const token = u.searchParams.get("token") || "";
-      const base = (u.origin === window.location.origin ? "" : u.origin) + u.pathname + "/api";
+      // 始终走当前页面同源路径：DSH Desktop 页面是 dsh-app://app，而宿主注入的 url
+      // 写的是 127.0.0.1:<随机端口>。跨源直接请求本机端口会被 CORS 拦成 Failed to fetch；
+      // 同源相对路径由桌面外壳带认证转发到宿主（浏览器里当前 origin 本来也是宿主）。
+      const base = u.pathname.replace(/\/+$/, "") + "/api";
       return { token, base };
     }
 
@@ -255,6 +259,9 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState("");
       const [notice, setNotice] = useState("");
       const [noticeTone, setNoticeTone] = useState("");
+      const [manualRunning, setManualRunning] = useState(false);
+      const [manualArmed, setManualArmed] = useState(false);
+      const [manualNotice, setManualNotice] = useState(null);
 
       const dirty = isDirty(draft, config);
       const dirtyRef = useRef(dirty);
@@ -364,13 +371,39 @@ window.__ModuleLoader__.load({
         setNoticeTone("");
       };
 
+      const runManual = useCallback(async () => {
+        if (manualRunning) return;
+        setManualArmed(false);
+        setManualRunning(true);
+        setManualNotice({ tone: "info", text: "手动更新进行中：正在备份、自检、扫描并投递整理任务，请稍候…" });
+        try {
+          const data = await request("POST", "/manual-run", {});
+          if (data && data.status) setStatus(data.status);
+          const res = (data && data.result) || {};
+          if (data && data.ok) {
+            setManualNotice({ tone: res.delivered ? "ok" : "warn", text: String(res.text || "手动更新已完成。") });
+          } else {
+            setManualNotice({ tone: "bad", text: String((data && data.text) || res.text || "手动更新失败，未完成。") });
+          }
+        } catch (err) {
+          setManualNotice({ tone: "bad", text: "手动更新没有完成：" + (err && err.message ? err.message : String(err)) });
+        } finally {
+          setManualRunning(false);
+          // 运行后状态可能已变（忙碌/最近运行/水位线），补拉一次最新快照。
+          try {
+            const fresh = await request("GET", "/state");
+            if (fresh && fresh.status) setStatus(fresh.status);
+          } catch { /* 保留手动更新的提示 */ }
+        }
+      }, [manualRunning]);
+
       const header = h("div", { className: "mk-head" },
         h("div", null,
           h("div", { className: "mk-title-row" },
             h("h2", { className: "mk-title" }, "记忆整理 · dsh-memory-keeper"),
             status ? h(Pill, { tone: status.busy ? "warn" : "ok" }, status.busy ? "任务进行中" : "v" + status.version) : null),
-          h("p", { className: "mk-sub" }, "白天暂存与每日整理的状态和常用设置。这里只读状态、改设置；不会触发整理，也不会唤醒模型。")),
-        h("button", { className: "mk-btn", type: "button", disabled: loading || saving, onClick: load }, loading ? "读取中…" : "重新读取"));
+          h("p", { className: "mk-sub" }, "白天暂存与每日整理的状态、常用设置和手动更新。点“手动更新”会立即跑一次真实整理并唤醒模型；不会自动改设置。")),
+        h("button", { className: "mk-btn", type: "button", disabled: loading || saving || manualRunning, onClick: load }, loading ? "读取中…" : "重新读取"));
 
       const children = [header];
 
@@ -401,6 +434,26 @@ window.__ModuleLoader__.load({
 
         if (s.lastError) children.push(h("div", { className: "mk-banner warn", key: "lastError" }, "插件最近错误：" + s.lastError));
 
+        const mu = s.manualUpdates || { count: 0, recordedEntries: 0, skippedEntries: 0, last: null };
+        const manualBusy = Boolean(s.busy) || manualRunning;
+        const manualChildren = [
+          h("p", { className: "mk-hint", key: "manual-desc", style: { margin: "0 0 10px" } },
+            "立即执行备份 → 索引 → 每日自检 → 扫描 → 交给「记忆整理」会话，会唤醒模型并可能写入长期记忆；整理仍需该会话确认后才归档。手动确认完成后会记入“手动更新记录”：到点自动整理时先读取这些记录，只整理剩下没被记录的暂存条目，不重复整理。"),
+        ];
+        if (manualNotice) manualChildren.push(h("div", { className: "mk-banner mk-manual-result " + (manualNotice.tone || "info"), role: "status", key: "manual-notice" }, manualNotice.text));
+        manualChildren.push(h("div", { className: "mk-hint", key: "manual-last", style: { margin: "8px 0 10px" } },
+          mu.count
+            ? "手动更新记录 " + mu.count + " 条 · 已记录 " + mu.recordedEntries + " 条暂存；最近：" + fmtTime(mu.last && mu.last.completedAt, tz) + "（slot " + ((mu.last && mu.last.slot) || "—") + "，本次 " + ((mu.last && mu.last.entries) || 0) + " 条）" + (mu.skippedEntries ? "；当前自动整理按记录跳过 " + mu.skippedEntries + " 条" : "")
+            : "尚无已完成的手动更新记录；自动整理按日常方式处理全部待整理暂存。"));
+        manualChildren.push(h("div", { className: "mk-actions", key: "manual-actions" }, manualArmed && !manualRunning
+          ? [
+            h("span", { className: "mk-save-status warn", key: "manual-confirm-text" }, "会真实唤醒模型并消耗额度，确认现在开始？"),
+            h("button", { className: "mk-btn primary", type: "button", key: "manual-confirm", onClick: runManual }, "确认开始"),
+            h("button", { className: "mk-btn", type: "button", key: "manual-cancel", onClick: () => setManualArmed(false) }, "取消"),
+          ]
+          : h("button", { className: "mk-btn primary", type: "button", disabled: manualBusy || loading || saving, onClick: () => { setManualNotice(null); setManualArmed(true); } }, manualRunning ? "手动更新中…" : (s.busy ? "插件正忙…" : "手动更新…"))));
+        children.push(h(Section, { title: "手动更新（提前整理）", key: "manual", extra: "真实运行 · 可随时重新读取状态" }, manualChildren));
+
         const statusRows = [
           h(KV, { label: "现在", key: "now" }, s.nowLocal + "（" + s.timezone + "）" + (s.busy ? " · 任务进行中" : "")),
           h(KV, { label: "定时", key: "sched" }, "每日 " + pad2(s.schedule.hour) + ":" + pad2(s.schedule.minute) + "（" + s.schedule.timezone + "）"),
@@ -418,7 +471,7 @@ window.__ModuleLoader__.load({
               s.lastDeliveryTest.error ? h("div", { className: "mk-error-text" }, s.lastDeliveryTest.error) : null)
             : h("span", { className: "mk-muted" }, "尚未")),
           h(KV, { label: "当前记忆快照", key: "memory" }, s.memory.summary),
-          h(KV, { label: "白天暂存（自有库）", key: "daily" }, s.daily.summary),
+          h(KV, { label: "白天暂存（自有库）", key: "daily" }, s.daily.summary + (s.daily.manualSkippedEntries ? "；已按手动更新记录跳过 " + s.daily.manualSkippedEntries + " 条" : "")),
           h(KV, { label: "暂存注入", key: "inject" }, s.injection.enabled
             ? "开，上限 " + s.injection.maxChars + " 字符（order " + s.injection.order + "，动态读取，不写入 core/topics）"
             : "关（dailyInjectMaxChars = 0）"),

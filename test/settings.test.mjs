@@ -46,7 +46,7 @@ async function invoke(handler, opts) {
   return { status: res.statusCode, headers: res.headers, json, raw: res.body };
 }
 
-function mount({ editor, config = { ...BASE_CONFIG }, status = { ok: true, version: VERSION }, log } = {}) {
+function mount({ editor, config = { ...BASE_CONFIG }, status = { ok: true, version: VERSION }, log, onManualRun } = {}) {
   let registered = null;
   let injectTable = null;
   let offIndex = 0;
@@ -73,7 +73,7 @@ function mount({ editor, config = { ...BASE_CONFIG }, status = { ok: true, versi
   };
   let configState = { ...config };
   const server = createSettingsServer({
-    ctx, pluginCtx, getConfig: () => publicConfig(configState), getStatus: () => status, log,
+    ctx, pluginCtx, getConfig: () => publicConfig(configState), getStatus: () => status, log, onManualRun,
   });
   return {
     server, webServer, pluginCtx, get route() { return registered; }, get injectTable() { return injectTable; }, get offIndex() { return offIndex; },
@@ -291,4 +291,97 @@ test('guiStatus 输出只读状态与自检清单（临时工作区）', () => {
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('桌面 dsh-app://app 页面：配置客户端走页面同源相对地址，不跨源直连宿主端口', async () => {
+  const vm = await import('node:vm');
+  const file = new URL('../client.js', import.meta.url);
+  const marker = '    return module.exports;';
+  const source = fs.readFileSync(file, 'utf8');
+  assert.ok(source.includes(marker), 'client factory return marker changed');
+  const instrumented = source.replace(marker, `    globalThis.__probeResolveApi = resolveApi;\n${marker}`);
+  let definition = null;
+  const sandbox = {
+    URL,
+    window: {
+      location: { origin: 'dsh-app://app' },
+      __ModuleLoader__: { load(d) { definition = d; } },
+    },
+    __DSH_MEMORY_KEEPER_SETTINGS__: { url: 'http://127.0.0.1:49403/dsh-memory-keeper/settings?token=test-token' },
+  };
+  vm.runInNewContext(instrumented, sandbox, { filename: file.pathname });
+  const fakeReact = {
+    createElement() {}, useState(value) { return [value, () => {}]; }, useEffect() {},
+    useRef(value) { return { current: value }; }, useCallback(fn) { return fn; },
+  };
+  const exports_ = definition.factory((name) => {
+    if (name === 'react') return fakeReact;
+    throw new Error(`unexpected require: ${name}`);
+  });
+  assert.equal(typeof exports_.apply, 'function');
+  const api = sandbox.__probeResolveApi();
+  assert.equal(api.token, 'test-token');
+  assert.equal(api.base, '/dsh-memory-keeper/settings/api');
+  assert.equal(
+    new URL(`${api.base}/state`, sandbox.window.location.origin).href,
+    'dsh-app://app/dsh-memory-keeper/settings/api/state',
+  );
+  assert.equal(
+    new URL(`${api.base}/config`, sandbox.window.location.origin).href,
+    'dsh-app://app/dsh-memory-keeper/settings/api/config',
+  );
+});
+
+test('POST /api/manual-run：校验 token、回传结果与最新状态，不写配置', async () => {
+  let calls = 0;
+  const m = mount({
+    onManualRun: async () => {
+      calls += 1;
+      return { ok: true, delivered: true, text: '已投递手动整理，今日 2 条待确认。' };
+    },
+  });
+  const token = tokenFrom(m.server);
+  const denied = await invoke(m.route.handler, { method: 'POST', url: '/api/manual-run', headers: {}, body: {} });
+  assert.equal(denied.status, 401);
+  assert.equal(calls, 0);
+  const done = await invoke(m.route.handler, {
+    method: 'POST', url: '/api/manual-run', headers: { [SETTINGS_TOKEN_HEADER]: token }, body: {},
+  });
+  assert.equal(done.status, 200);
+  assert.equal(done.json.ok, true);
+  assert.equal(done.json.text, '已投递手动整理，今日 2 条待确认。');
+  assert.equal(done.json.result.delivered, true);
+  assert.deepEqual(done.json.status, { ok: true, version: VERSION });
+  assert.equal(calls, 1);
+  // 手动运行不需要也不接受配置补丁：带配置体不会触发 configEditor
+  let edited = 0;
+  const m2 = mount({
+    editor: { entries: () => [], documentPath: '' },
+    onManualRun: async () => ({ ok: false, delivered: false, text: '联动检查未通过' }),
+  });
+  const token2 = tokenFrom(m2.server);
+  const failed = await invoke(m2.route.handler, {
+    method: 'POST', url: '/api/manual-run', headers: { [SETTINGS_TOKEN_HEADER]: token2 }, body: { hour: 3 },
+  });
+  assert.equal(failed.status, 200);
+  assert.equal(failed.json.ok, false);
+  assert.match(failed.json.text, /联动检查未通过/);
+  assert.equal(edited, 0);
+});
+
+test('POST /api/manual-run：缺执行入口 503，执行抛错 500 并说明原因', async () => {
+  const m = mount();
+  const token = tokenFrom(m.server);
+  const noHandler = await invoke(m.route.handler, {
+    method: 'POST', url: '/api/manual-run', headers: { [SETTINGS_TOKEN_HEADER]: token }, body: {},
+  });
+  assert.equal(noHandler.status, 503);
+  assert.match(noHandler.json.error, /手动更新不可用/);
+  const m2 = mount({ onManualRun: async () => { throw new Error('磁盘满了'); } });
+  const token2 = tokenFrom(m2.server);
+  const boom = await invoke(m2.route.handler, {
+    method: 'POST', url: '/api/manual-run', headers: { [SETTINGS_TOKEN_HEADER]: token2 }, body: {},
+  });
+  assert.equal(boom.status, 500);
+  assert.match(boom.json.error, /手动更新失败：磁盘满了/);
 });

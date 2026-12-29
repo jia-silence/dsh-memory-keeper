@@ -144,10 +144,11 @@ function errorText(error) {
  * @param {object} options.pluginCtx    插件自己的上下文（用于取 configEditor 和 fiber.entry）
  * @param {() => object} options.getConfig  当前生效设置（白名单）
  * @param {() => object} options.getStatus  只读状态快照（不含密钥）
+ * @param {() => Promise<{ok: boolean, text?: string}>} [options.onManualRun]  手动更新回调（真实整理，会唤醒模型）
  * @param {(message: string) => void} [options.log]
  * @returns {null | { url: string, dispose: () => void }}
  */
-export function createSettingsServer({ ctx, pluginCtx, getConfig, getStatus, log = () => {} }) {
+export function createSettingsServer({ ctx, pluginCtx, getConfig, getStatus, onManualRun, log = () => {} }) {
   const webServer = ctx?.get?.('webServer');
   if (!webServer || typeof webServer.register !== 'function') return null;
   const token = randomBytes(32).toString('hex');
@@ -200,6 +201,26 @@ export function createSettingsServer({ ctx, pluginCtx, getConfig, getStatus, log
         }
         // 普通配置项写入后 Loader 会重启本插件；旧实例的 token 随即失效，页面需刷新。
         return json(res, 200, { changed: true, restarted: true, changedKeys });
+      }
+      if (method === 'POST' && pathname === '/api/manual-run') {
+        try { await readBody(req); } catch (error) {
+          return json(res, error?.status === 413 ? 413 : 400, { error: error?.status === 413 ? '请求体过大' : errorText(error) });
+        }
+        if (typeof onManualRun !== 'function') {
+          return json(res, 503, { error: '手动更新不可用：插件实例没有提供执行入口（请重新启用 dsh-memory-keeper）。' });
+        }
+        let result;
+        try { result = await onManualRun(); }
+        catch (error) {
+          log(`[dsh-memory-keeper] manual run failed: ${errorText(error)}`);
+          return json(res, 500, { error: `手动更新失败：${errorText(error)}` });
+        }
+        let status = null;
+        try { status = getStatus(); } catch { status = null; }
+        const out = result && typeof result === 'object' ? result : {};
+        return json(res, 200, {
+          ok: Boolean(out.ok), text: String(out.text || ''), result: out, status,
+        });
       }
       return json(res, 404, { error: 'not found' });
     } catch (error) {
