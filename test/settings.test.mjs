@@ -153,6 +153,24 @@ test('注册带 token 的入口、注入全局变量、dispose 清理', () => {
   assert.equal(m.offIndex, 1);
 });
 
+test('token 在同一进程内跨插件重载复用：热重载后旧页面手里的 token 仍然有效', async () => {
+  const first = mount();
+  const tokenA = tokenFrom(first.server);
+  first.server.dispose();
+
+  const second = mount();
+  const tokenB = tokenFrom(second.server);
+  assert.equal(tokenB, tokenA, '重载后沿用同一进程 token');
+
+  // 模拟 DSH Desktop 只在启动时采集过一次页面注入：客户端手里是旧 token，请求打到新实例。
+  const state = await invoke(second.route.handler, {
+    url: SETTINGS_PATH + '/api/state',
+    headers: { [SETTINGS_TOKEN_HEADER]: tokenA },
+  });
+  assert.equal(state.status, 200);
+  second.server.dispose();
+});
+
 test('状态接口校验 token，并只返回白名单配置', async () => {
   const m = mount({ config: { ...BASE_CONFIG, secret: 'hidden', scripts: { backup: 'x' } } });
   const token = tokenFrom(m.server);

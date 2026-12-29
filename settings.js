@@ -2,14 +2,29 @@
  * dsh-memory-keeper · 插件详情页的宿主侧接口（挂在本机 DSH webServer 的认证路由后）。
  *
  * 只读状态 + 少量常用设置。配置保存走官方 configEditor，不直接读写 profile 的
- * cordis.patch.yml；页面地址带本实例随机 token，API 还要校验请求头；响应不回传任何
+ * cordis.patch.yml；页面地址带本进程内稳定的随机 token，API 还要校验请求头；响应不回传任何
  * 其它插件的配置。普通配置项保存后插件会重启，页面需要刷新一次。
+ *
+ * token 在同一 DSH 进程内跨插件重载复用（Symbol.for 挂到 globalThis，不写磁盘、不对外暴露）：
+ * DSH Desktop 的页面注入只在应用启动时采集一次，如果热重载就换 token，已打开的页面会一直 401，
+ * 只能靠重启整个应用恢复。进程重启后重新随机生成，页面重新加载时拿到新的 token。
  */
 import { randomBytes } from 'node:crypto';
 
 export const SETTINGS_PATH = '/dsh-memory-keeper/settings';
 export const SETTINGS_GLOBAL = '__DSH_MEMORY_KEEPER_SETTINGS__';
 export const SETTINGS_TOKEN_HEADER = 'x-memory-keeper-token';
+const TOKEN_SLOT = Symbol.for('dsh-memory-keeper.settings-token.v1');
+
+function processToken() {
+  const existing = globalThis[TOKEN_SLOT];
+  if (typeof existing === 'string' && existing.length === 64) return existing;
+  const token = randomBytes(32).toString('hex');
+  try {
+    Object.defineProperty(globalThis, TOKEN_SLOT, { value: token, configurable: true, enumerable: false, writable: false });
+  } catch { globalThis[TOKEN_SLOT] = token; }
+  return token;
+}
 
 const MAX_BODY = 16 * 1024;
 const TZ_RE = /^[A-Za-z0-9_+\-/]{1,64}$/;
@@ -151,7 +166,7 @@ function errorText(error) {
 export function createSettingsServer({ ctx, pluginCtx, getConfig, getStatus, onManualRun, log = () => {} }) {
   const webServer = ctx?.get?.('webServer');
   if (!webServer || typeof webServer.register !== 'function') return null;
-  const token = randomBytes(32).toString('hex');
+  const token = processToken();
   const apiPrefix = SETTINGS_PATH + '/api';
 
   const handle = async (req, res) => {
@@ -199,7 +214,7 @@ export function createSettingsServer({ ctx, pluginCtx, getConfig, getStatus, onM
           log(`[dsh-memory-keeper] save settings failed: ${errorText(error)}`);
           return json(res, 409, { error: `保存失败：${errorText(error)}` });
         }
-        // 普通配置项写入后 Loader 会重启本插件；旧实例的 token 随即失效，页面需刷新。
+        // 普通配置项写入后 Loader 会重启本插件；令牌进程内复用，页面刷新后即可连上新实例。
         return json(res, 200, { changed: true, restarted: true, changedKeys });
       }
       if (method === 'POST' && pathname === '/api/manual-run') {
