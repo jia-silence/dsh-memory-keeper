@@ -1,6 +1,6 @@
 # dsh-memory-keeper
 
-[中文](README.md) · Version 2.2.1
+[中文](README.md) · Version 2.2.2
 
 ## Features
 
